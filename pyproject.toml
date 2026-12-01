@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "beautifulsoup4>=4.15.0",
-    "httpx>=0.28.1",
+    "httpx>=0.29.0",
     "patchright>=1.64.4",
     "pillow>=13.0.0",
     "pydantic>=2.14.4",
