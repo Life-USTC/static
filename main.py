@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from rich.logging import RichHandler
 
 from src.guesses import SQLiteGuessStore
-from src.http import RequestSession
+from src.http import DEFAULT_HTTP_TIMEOUT_MS, RequestSession
 from src.observed_contracts import (
     ObservedContractCollector,
     log_contract_diagnostics,
@@ -32,9 +32,10 @@ from src.platforms.catalog.groups import refresh_catalog_groups
 from src.platforms.catalog.plans import refresh_study_plans
 from src.platforms.catalog.sections import refresh_catalog_semester_details
 from src.platforms.catalog.semesters import refresh_catalog_curriculum
+from src.platforms.catalog.session import CatalogSession
 from src.platforms.catalog.substitutions import refresh_course_substitutions
 from src.platforms.jw import refresh_jw
-from src.platforms.passport import USTCSession
+from src.platforms.passport import USTCSession, school_timeout_ms
 from src.platforms.young import collect_young, make_young_events
 from src.sqlite_store import GUESSES_FILENAME, SNAPSHOT_FILENAME, SQLiteModelStore
 from tools.platform_snapshots import (
@@ -156,16 +157,25 @@ async def _main() -> None:
         os.getenv("USTC_PASSPORT_USERNAME") and os.getenv("USTC_PASSPORT_PASSWORD")
     )
 
+    async def authenticate(platform: str) -> RequestSession:
+        return await resources.enter_async_context(
+            USTCSession(catalog_login=platform == "catalog", jw_login=platform == "jw")
+        )
+
     async def connect(platform: str) -> RequestSession:
-        if authenticated:
-            return await resources.enter_async_context(
-                USTCSession(
-                    catalog_login=platform == "catalog", jw_login=platform == "jw"
-                )
-            )
+        if platform == "jw" and authenticated:
+            return await authenticate(platform)
         client = await resources.enter_async_context(
             httpx.AsyncClient(follow_redirects=True)
         )
+        if platform == "catalog":
+            return CatalogSession(
+                client=client,
+                authenticate=partial(authenticate, platform) if authenticated else None,
+                timeout_ms=school_timeout_ms()
+                if authenticated
+                else DEFAULT_HTTP_TIMEOUT_MS,
+            )
         return RequestSession(client=client, page=None)
 
     async def school_session(platform: str = "catalog") -> RequestSession:

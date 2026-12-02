@@ -39,7 +39,7 @@ class BuilderIsolationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(results["young"]["status"], "ok")
             self.assertEqual(status["builders"], results)
 
-    async def test_anonymous_catalog_collectors_share_one_session(self):
+    async def test_catalog_collectors_start_anonymous_even_with_credentials(self):
         sessions = []
 
         async def collect(session, store):
@@ -47,7 +47,14 @@ class BuilderIsolationTest(unittest.IsolatedAsyncioTestCase):
 
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.dict(os.environ, {}, clear=True),
+            patch.dict(
+                os.environ,
+                {
+                    "USTC_PASSPORT_USERNAME": "dummy-user",
+                    "USTC_PASSPORT_PASSWORD": "dummy-password",
+                },
+                clear=True,
+            ),
             patch.object(main, "__file__", str(Path(directory) / "main.py")),
             patch.object(main, "load_dotenv"),
             patch("sys.argv", ["main.py", "--catalog-relationships"]),

@@ -15,6 +15,7 @@ from tenacity import (
     wait_exponential,
 )
 
+DEFAULT_HTTP_TIMEOUT_MS = 10 * 60 * 1000
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 
 
@@ -88,7 +89,7 @@ class RequestSession:
         *,
         client: httpx.AsyncClient,
         page: Any | None,
-        timeout_ms: int = 10 * 60 * 1000,
+        timeout_ms: int = DEFAULT_HTTP_TIMEOUT_MS,
         fail_on_status_code: bool = True,
         transient_retries: int = 3,
     ):
@@ -98,6 +99,9 @@ class RequestSession:
         self.fail_on_status_code = fail_on_status_code
         self.transient_retries = transient_retries
         self.logger = logging.getLogger(__name__)
+
+    async def _send(self, method: str, url: str, **params: Any) -> httpx.Response:
+        return await self.client.request(method, url, **params)
 
     async def _request(self, method: str, url: str, *, data: Any = None, **kwargs):
         timeout = kwargs.get("timeout", self.timeout_ms)
@@ -109,7 +113,7 @@ class RequestSession:
         retries = kwargs.get("transient_retries", self.transient_retries)
 
         async def request():
-            response = await self.client.request(method, url, **params)
+            response = await self._send(method, url, **params)
             if kwargs.get("fail_on_status_code", self.fail_on_status_code):
                 response.raise_for_status()
             return self._Response(response)

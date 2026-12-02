@@ -4,8 +4,10 @@ import asyncio
 import logging
 import os
 import re
+import signal
+import sys
 from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from enum import Enum, auto
 from time import monotonic, time
 
@@ -44,6 +46,13 @@ class _LoginStep(Enum):
     TOTP_TAB = auto()
 
 
+def school_timeout_ms() -> int:
+    timeout = int(os.getenv("USTC_TIMEOUT_MS", "60000"))
+    if timeout <= 0:
+        raise ValueError("USTC_TIMEOUT_MS must be positive")
+    return timeout
+
+
 def _create_request_http_client(
     *, cookies: httpx.Cookies, user_agent: str
 ) -> httpx.AsyncClient:
@@ -57,6 +66,35 @@ def _create_request_http_client(
             "user-agent": user_agent,
         },
     )
+
+
+async def _install_chromium() -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "patchright",
+        "install",
+        "chromium",
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("USTC_PASSPORT_")
+        },
+        start_new_session=os.name == "posix",
+    )
+    try:
+        status = await process.wait()
+    except asyncio.CancelledError:
+        with suppress(ProcessLookupError):
+            if os.name == "posix":
+                # The Python CLI starts the Patchright driver as a child.
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        await process.wait()
+        raise
+    if status:
+        raise RuntimeError(f"Chromium installation failed with exit status {status}")
 
 
 class USTCSession:
@@ -73,9 +111,7 @@ class USTCSession:
         self.after_login_services = after_login_services
         self.catalog_login = catalog_login
         self.jw_login = jw_login
-        self.timeout_ms = int(os.getenv("USTC_TIMEOUT_MS", "60000"))
-        if self.timeout_ms <= 0:
-            raise ValueError("USTC_TIMEOUT_MS must be positive")
+        self.timeout_ms = school_timeout_ms()
         self.attempts = max(int(os.getenv("USTC_LOGIN_ATTEMPTS", "3")), 1)
         self.username = os.getenv("USTC_PASSPORT_USERNAME", "")
         self.password = os.getenv("USTC_PASSPORT_PASSWORD", "")
@@ -93,6 +129,8 @@ class USTCSession:
 
     async def __aenter__(self) -> RequestSession:
         try:
+            if os.getenv("USTC_INSTALL_CHROMIUM") == "1":
+                await _install_chromium()
             self.playwright = await self.resources.enter_async_context(
                 async_playwright()
             )
