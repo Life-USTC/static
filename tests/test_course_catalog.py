@@ -142,16 +142,62 @@ class CourseCatalogTest(unittest.IsolatedAsyncioTestCase):
             "documents": '{"body":"<p>实验</p>"}',
             "periods": [
                 {"experiment": "实验", "period": 1.5, "nameZh": "设计型"},
+                {"experiment": "验证", "period": 2, "nameZh": "验证型"},
             ],
         }
-        self.profiles["B"].update(credit=2.5, syllabus=syllabus, textbooks=[])
+        textbook = dict(
+            nameZh="教材原名",
+            nameEn=None,
+            publish=1,
+            author="样例作者",
+            isbn="00001234",
+            publishingHouse="样例出版社",
+            edition="第一版",
+            dates=None,
+            price=30.25,
+            type=None,
+            grade=None,
+            content="<p>说明</p>",
+            remark=None,
+        )
+        self.profiles["B"].update(
+            credit=2.5,
+            desc={"cn": "<p>简介 &amp; 说明</p>", "en": None},
+            syllabus=syllabus,
+            textbooks=[textbook],
+        )
+        self.profiles["C"]["textbooks"] = []
         self.index.append(self.index[0])
         await self.refresh()
         self.assertEqual(
             {code: json.loads(raw) for code, raw in self.saved().items()}, self.profiles
         )
-        fields = self.db.execute(f"SELECT period FROM {TABLE}_syllabus_periods")
-        self.assertEqual(fields.fetchall(), [(1.5,)])
+        book = self.db.execute(f"""
+            SELECT course.code, textbook.isbn, textbook.content, description.cn
+            FROM {TABLE} AS course
+            JOIN {TABLE}_textbooks AS textbook
+                ON textbook.parent_store_id = course.store_id
+            JOIN {TABLE}_desc AS description
+                ON description.parent_store_id = course.store_id
+        """).fetchall()
+        self.assertEqual(
+            book, [("B", "00001234", "<p>说明</p>", "<p>简介 &amp; 说明</p>")]
+        )
+        periods = self.db.execute(f"""
+            SELECT syllabus.documents, period.period,
+                typeof(period.period), period.nameZh
+            FROM {TABLE}_syllabus AS syllabus
+            JOIN {TABLE}_syllabus_periods AS period
+                ON period.parent_store_id = syllabus.store_id
+            ORDER BY period.position
+        """).fetchall()
+        self.assertEqual(
+            periods,
+            [
+                (syllabus["documents"], 1.5, "real", "设计型"),
+                (syllabus["documents"], 2, "integer", "验证型"),
+            ],
+        )
         old = datetime.now(UTC) - timedelta(days=15)
         self.db.execute(
             f"UPDATE upstream_fetches SET fetched_at=? WHERE id IN "
@@ -164,9 +210,12 @@ class CourseCatalogTest(unittest.IsolatedAsyncioTestCase):
         self.index[1], self.profiles["B"] = summary("B", "更新"), profile("B")
         await self.refresh()
         self.assertEqual(self.requests, [["B"]])
-        self.assertFalse(
-            self.db.execute(f"SELECT * FROM {TABLE}_syllabus_periods").fetchall()
-        )
+        for suffix in ("desc", "textbooks", "syllabus", "syllabus_periods"):
+            with self.subTest(descendant=suffix):
+                (count,) = self.db.execute(
+                    f"SELECT count(*) FROM {TABLE}_{suffix}"
+                ).fetchone()
+                self.assertEqual(count, 0)
         await self.refresh()
         self.assertEqual(self.requests, [])
 

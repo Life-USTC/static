@@ -56,14 +56,20 @@ def compact(db: Connection) -> None:
     removed = [
         table for table in schema.tables.values() if _omitted_from_legacy(table.name)
     ]
+    retained = [table for table in schema.tables.values() if table not in removed]
+    for table in retained:
+        for foreign_key in table.foreign_keys:
+            parent = foreign_key.column.table
+            if parent in removed:
+                raise ValueError(f"{table.name} references omitted table {parent.name}")
     schema.drop_all(db, tables=removed)
     driver = sqlite_driver(db)
     driver.create_function("omit_catalog", 1, _omitted_from_legacy)
     driver.create_function("omit_metadata", 1, _legacy_metadata_excluded)
     fetches = schema.tables["upstream_fetches"]
     db.execute(delete(fetches).where(func.omit_catalog(fetches.c.source)))
-    for table in schema.tables.values():
-        if _omitted_from_legacy(table.name) or "fetch_id" not in table.c:
+    for table in retained:
+        if "fetch_id" not in table.c:
             continue
         missing = (
             select(literal(1))
