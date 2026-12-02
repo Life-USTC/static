@@ -329,14 +329,20 @@ def _profile(course, lesson=None):
     return profile
 
 
-def _write_profiles(store, table, rows, fetch_id, semester_id):
+def _write_profiles(
+    store, table, rows, fetch_id, semester_id, *, replace_from: list[str] | None = None
+):
+    update_filter = ""
+    if replace_from is not None:
+        placeholders = ", ".join("?" for _ in replace_from)
+        update_filter = f" WHERE {table}.semester_id IN ({placeholders})"
     store.conn.executemany(
         f"INSERT INTO {table}(id,code,payload_json,semester_id,fetch_id,courseId) "
         "VALUES (?,?,?,?,?,?) "
         "ON CONFLICT(id) DO UPDATE SET code=excluded.code, "
         "payload_json=excluded.payload_json, "
         "semester_id=excluded.semester_id, fetch_id=excluded.fetch_id, "
-        "courseId=excluded.courseId",
+        "courseId=excluded.courseId" + update_filter,
         [
             (
                 row["id"],
@@ -345,6 +351,7 @@ def _write_profiles(store, table, rows, fetch_id, semester_id):
                 semester_id,
                 fetch_id,
                 row.get("courseId"),
+                *(replace_from or ()),
             )
             for row in rows
         ],
@@ -363,8 +370,9 @@ async def refresh_jw_profiles(session: RequestSession, store: SQLiteModelStore):
             "ON DELETE CASCADE)"
         )
     failures = []
-    # Oldest first: shared course defaults are taken from the latest offering.
-    for semester_id, name in reversed(terms):
+    oldest_first = terms[::-1]
+    semester_ids = [semester_id for semester_id, _ in oldest_first]
+    for index, (semester_id, name) in enumerate(oldest_first):
         key = f"jw_catalog_semester_{semester_id}"
         saved = store.conn.execute(
             "SELECT value FROM metadata WHERE key=?", (key,)
@@ -422,7 +430,15 @@ async def refresh_jw_profiles(session: RequestSession, store: SQLiteModelStore):
                 url=f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{semester_id}",
                 context={"semester_id": semester_id},
             )
-            _write_profiles(store, COURSES, courses.values(), fetch_id, semester_id)
+            # A newer course profile can belong to a semester skipped as fresh.
+            _write_profiles(
+                store,
+                COURSES,
+                courses.values(),
+                fetch_id,
+                semester_id,
+                replace_from=semester_ids[: index + 1],
+            )
             _write_profiles(store, LESSONS, lessons, fetch_id, semester_id)
             store.put_metadata(
                 {

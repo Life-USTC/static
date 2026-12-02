@@ -12,6 +12,61 @@ from src.sqlite_store import SQLiteModelStore
 
 
 class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_historical_refresh_keeps_the_newer_course_profile(self):
+        store = SQLiteModelStore(":memory:")
+        self.addCleanup(store.close)
+        older, newer = "400", "461"
+        terms = [(newer, "2026年秋季学期"), (older, "2024年秋季学期")]
+
+        async def fetch(_session, semester_id):
+            return {
+                "data": [
+                    {
+                        "id": int(semester_id),
+                        "code": f"001.{semester_id}",
+                        "course": {
+                            "id": 1,
+                            "code": "001",
+                            "nameZh": f"课程 {semester_id}",
+                        },
+                        "semester": {"id": int(semester_id)},
+                    }
+                ]
+            }
+
+        with (
+            patch("src.platforms.jw.fetch_jw_semesters", AsyncMock(return_value=terms)),
+            patch(
+                "src.platforms.jw.fetch_jw_courses_json",
+                AsyncMock(side_effect=fetch),
+            ) as requests,
+        ):
+            session = AsyncMock()
+            await refresh_jw_profiles(session, store)
+            with store.conn:
+                store.conn.execute(
+                    "DELETE FROM metadata WHERE key=?",
+                    (f"jw_catalog_semester_{older}",),
+                )
+            requests.reset_mock()
+            await refresh_jw_profiles(session, store)
+            requests.assert_awaited_once_with(session, older)
+
+        self.assertEqual(
+            store.conn.execute(
+                f"SELECT semester_id, json_extract(payload_json, '$.name.cn') "
+                f"FROM {COURSES} WHERE id=1"
+            ).fetchone(),
+            (newer, f"课程 {newer}"),
+        )
+        self.assertEqual(
+            store.conn.execute(
+                f"SELECT semester_id FROM {LESSONS} ORDER BY id"
+            ).fetchall(),
+            [(older,), (newer,)],
+        )
+        self.assertEqual(store.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     async def test_paginated_list_checks_completeness(self):
         def page(index, total=201):
             rows = [
