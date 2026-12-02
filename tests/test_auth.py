@@ -160,8 +160,10 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
             patch("src.platforms.passport.time", side_effect=[29, 30]),
             patch("src.platforms.passport.asyncio.sleep") as sleep,
             patch.object(totp, "at", return_value="123456") as code_at,
+            self.assertLogs(session.logger) as logs,
         ):
-            await session._finish_login("/done")
+            async with asyncio.timeout(60) as deadline:
+                await session._finish_login("/done", deadline)
 
         sleep.assert_awaited_once_with(1)
         code_at.assert_called_once_with(30)
@@ -170,6 +172,42 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
         locators["input.opt_code_input:visible"].fill.assert_awaited_once_with("123456")
         locators['button[type="submit"]:visible'].click.assert_awaited_once()
         page.get_by_role.return_value.click.assert_not_awaited()
+        log_messages = "\n".join(logs.output)
+        self.assertIn("OTP input filled", log_messages)
+        self.assertIn("OTP submit clicked", log_messages)
+        self.assertIn("OTP callback reached", log_messages)
+        self.assertNotIn("123456", log_messages)
+
+    async def test_otp_preserves_a_bounded_verification_window(self) -> None:
+        session = self.create_session()
+        session.page = MagicMock(spec=Page)
+        loop = asyncio.get_running_loop()
+        for timeout_ms, remaining, minimum in (
+            (60_000, 16, 30),
+            (60_000, 45, None),
+            (20_000, 2, 20),
+        ):
+            with self.subTest(timeout_ms=timeout_ms, remaining=remaining):
+                session.timeout_ms = timeout_ms
+                deadline = MagicMock(spec=asyncio.Timeout)
+                entered = loop.time()
+                deadline.when.return_value = entered + remaining
+                with (
+                    patch.object(
+                        session,
+                        "_wait_for_login_step",
+                        side_effect=[_LoginStep.TOTP, _LoginStep.COMPLETE],
+                    ),
+                    patch.object(session, "_submit_totp"),
+                ):
+                    await session._finish_login("/done", deadline)
+                if minimum is None:
+                    deadline.reschedule.assert_not_called()
+                else:
+                    deadline.reschedule.assert_called_once()
+                    verify_by = deadline.reschedule.call_args.args[0]
+                    self.assertGreaterEqual(verify_by, entered + minimum)
+                    self.assertLessEqual(verify_by, loop.time() + minimum)
 
     async def test_browser_error_does_not_report_input_values(self) -> None:
         session = self.create_session()
@@ -217,11 +255,12 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
         session = self.create_session()
         session.page = page = MagicMock(spec=Page, url=JW_COURSE_SELECT_URL)
 
-        async def finish(_target):
+        async def finish(_target, _deadline):
             page.url = f"{JW_COURSE_SELECT_URL}/101"
 
         with patch.object(session, "_finish_login", side_effect=finish):
-            await session._login_jw()
+            async with asyncio.timeout(60) as deadline:
+                await session._login_jw(deadline)
         self.assertEqual(
             page.goto.await_args_list,
             [
