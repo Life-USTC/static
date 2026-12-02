@@ -19,10 +19,6 @@ def snapshot_connection(
         engine.dispose()
 
 
-def attach_snapshot(db: Connection, source: Path) -> None:
-    db.exec_driver_sql("ATTACH DATABASE ? AS incoming", (str(source),))
-
-
 def check_foreign_keys(db: Connection, message: str) -> None:
     if db.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
         raise ValueError(message)

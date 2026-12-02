@@ -1,0 +1,54 @@
+{
+  "result": {
+    "lessonList": [
+      {
+        "id": 1,
+        "code": "EXAMPLE.1",
+        "name": null,
+        "courseId": 2,
+        "bizTypeId": 2,
+        "courseName": null,
+        "courseTypeName": null,
+        "teacherAssignmentList": null,
+        "requiredPeriodInfo": null,
+        "actualPeriods": 32.0,
+        "scheduleState": "NOT_FULLY_SCHEDULED",
+        "limitCount": 60,
+        "stdCount": null,
+        "suggestScheduleWeeks": null,
+        "suggestScheduleWeekInfo": null,
+        "campusId": 9,
+        "roomTypeId": null,
+        "adminclassIds": null,
+        "remark": null,
+        "scheduleRemark": null,
+        "adminclasses": null,
+        "scheduleJsonParams": null,
+        "selectedStdCount": null
+      }
+    ],
+    "scheduleList": [
+      {
+        "lessonId": 1,
+        "scheduleGroupId": null,
+        "periods": 2.0,
+        "date": null,
+        "room": null,
+        "weekday": 2,
+        "startTime": null,
+        "endTime": null,
+        "teacherId": 27,
+        "personId": null,
+        "personName": "样例",
+        "experiment": null,
+        "customPlace": null,
+        "lessonType": null,
+        "weekIndex": 1,
+        "exerciseClass": null,
+        "startUnit": 0,
+        "endUnit": 0
+      }
+    ],
+    "scheduleGroupList": []
+  }
+}

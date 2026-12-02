@@ -16,14 +16,16 @@ import shutil
 import tempfile
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from urllib.parse import urlencode, urljoin
 
 import httpx
 import yaml
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError, NoSuchTableError
 from tenacity import (
@@ -132,11 +134,21 @@ class FetchedResource:
     too_large: bool = False
 
 
-@dataclass
-class CrawlResult:
-    pages: list[BlackboardPage] = field(default_factory=list)
-    contents: list[BlackboardContent] = field(default_factory=list)
-    resources: list[BlackboardResource] = field(default_factory=list)
+class CrawlResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    pages: list[BlackboardPage] = Field(default_factory=list)
+    contents: list[BlackboardContent] = Field(default_factory=list)
+    resources: list[BlackboardResource] = Field(default_factory=list)
+
+
+class BlackboardResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    base_url: str
+    courses: dict[str, CrawlResult]
+    request_count: int
+    synced_at: str
 
 
 def _now() -> str:
@@ -429,8 +441,12 @@ async def crawl_course(
     previous_resources = previous_resources or {}
     result = CrawlResult()
 
-    await session.start_course_session(course.id)
-    entry = await session.fetch_page(launcher_url(config.base_url, course.id))
+    launcher = launcher_url(config.base_url, course.id)
+    entry = await session.start_course_session(course.id)
+    if entry.status == 200 and entry.final_url == launcher:
+        entry = replace(entry, requested_url=launcher)
+    else:
+        entry = await session.fetch_page(launcher)
     course_title = parse_course_title(entry.text) or course.name
 
     entry_kind = classify_page(
@@ -670,7 +686,7 @@ def load_previous_resources(store: SQLiteModelStore) -> dict[str, dict[str, Any]
 def _store_results(
     store: SQLiteModelStore,
     *,
-    config: BlackboardConfig,
+    base_url: str,
     results: Mapping[str, CrawlResult],
 ) -> dict[str, int]:
     store.register_response_model(
@@ -696,7 +712,7 @@ def _store_results(
         pages_fetch_id = store.record_fetch(
             source=PAGES_SOURCE,
             method="GET",
-            url=launcher_url(config.base_url, course_id),
+            url=launcher_url(base_url, course_id),
             context={"course_id": course_id, "access_mode": ACCESS_MODE_GUEST},
         )
         for page in result.pages:
@@ -709,7 +725,7 @@ def _store_results(
         contents_fetch_id = store.record_fetch(
             source=CONTENTS_SOURCE,
             method="GET",
-            url=launcher_url(config.base_url, course_id),
+            url=launcher_url(base_url, course_id),
             context={"course_id": course_id, "access_mode": ACCESS_MODE_GUEST},
         )
         for content in result.contents:
@@ -721,7 +737,7 @@ def _store_results(
         resources_fetch_id = store.record_fetch(
             source=RESOURCES_SOURCE,
             method="GET",
-            url=launcher_url(config.base_url, course_id),
+            url=launcher_url(base_url, course_id),
             context={"course_id": course_id, "access_mode": ACCESS_MODE_GUEST},
         )
         for resource in result.resources:
@@ -738,6 +754,99 @@ def _store_results(
     return counts
 
 
+async def collect_blackboard(
+    config: BlackboardConfig | None = None,
+    *,
+    previous_resources: Mapping[str, Mapping[str, Any]] | None = None,
+    client: httpx.AsyncClient | None = None,
+    download_dir: Path | None = None,
+) -> BlackboardResult:
+    config = config or load_blackboard_config()
+    results: dict[str, CrawlResult] = {}
+    started = monotonic()
+    async with AsyncExitStack() as resources:
+        session = await resources.enter_async_context(
+            GuestSession(config, client=client, download_dir=download_dir)
+        )
+        entry = await session.fetch_page(config.base_url)
+        needs_gateway = "/nginx_auth" in entry.final_url
+        if needs_gateway:
+            # Authenticate the university network gate and retain guest access
+            # for Blackboard itself.
+            school = await resources.enter_async_context(
+                USTCSession(after_login_services=False)
+            )
+            page = school.page
+            assert page is not None
+            await page.goto(entry.final_url, wait_until="domcontentloaded")
+            await page.get_by_role("link", name="登录", exact=True).click()
+            await page.wait_for_url(
+                re.compile(r"^https://www\.bb\.ustc\.edu\.cn/(?!nginx_auth)"),
+                wait_until="domcontentloaded",
+            )
+            await school.sync_cookies_from_page()
+            if session._owns_client:
+                await session.client.aclose()
+            session.client = school.client
+            session._owns_client = False
+        logger.info(
+            "Blackboard connection ready in %.1fs (university gateway %s)",
+            monotonic() - started,
+            "authenticated" if needs_gateway else "not required",
+        )
+        for course in config.courses:
+            logger.info("Crawling Blackboard course %s", course.id)
+            started = monotonic()
+            before = session.request_count
+            results[course.id] = await crawl_course(
+                session,
+                course,
+                previous_resources=previous_resources,
+            )
+            logger.info(
+                "Blackboard course %s collected in %.1fs (%d requests)",
+                course.id,
+                monotonic() - started,
+                session.request_count - before,
+            )
+    return BlackboardResult(
+        base_url=config.base_url,
+        courses=results,
+        request_count=session.request_count,
+        synced_at=_now(),
+    )
+
+
+def apply_blackboard(store: SQLiteModelStore, result: BlackboardResult) -> None:
+    for source in (PAGES_SOURCE, RESOURCES_SOURCE, CONTENTS_SOURCE):
+        store.delete_source_fetches(source)
+    counts = _store_results(store, base_url=result.base_url, results=result.courses)
+    store.put_metadata(
+        {
+            "blackboard_access_mode": ACCESS_MODE_GUEST,
+            "blackboard_synced_at": result.synced_at,
+            "blackboard_course_count": len(result.courses),
+            "blackboard_request_count": result.request_count,
+            "blackboard_content_count": counts["contents"],
+            "blackboard_page_count": counts["pages"],
+            "blackboard_indexed_page_count": counts["indexed_pages"],
+            "blackboard_resource_count": counts["resources"],
+            "blackboard_public_resource_count": counts["public_resources"],
+            "blackboard_auth_required_resource_count": counts[
+                "auth_required_resources"
+            ],
+        }
+    )
+    logger.info(
+        "Blackboard guest crawl stored %s page(s), %s indexed, "
+        "%s resource(s), %s auth_required",
+        counts["pages"],
+        counts["indexed_pages"],
+        counts["resources"],
+        counts["auth_required_resources"],
+    )
+
+
 async def make_blackboard(
     config: BlackboardConfig | None = None,
     *,
@@ -746,7 +855,6 @@ async def make_blackboard(
 ) -> None:
     """Crawl the configured Blackboard courses into the static snapshot."""
 
-    config = config or load_blackboard_config()
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     snapshot_path = BUILD_DIR / SNAPSHOT_FILENAME
     reuse_snapshot = snapshot_path.exists()
@@ -760,69 +868,14 @@ async def make_blackboard(
 
         store = SQLiteModelStore(staged_snapshot_path, reset=not reuse_snapshot)
         try:
-            previous_resources = load_previous_resources(store)
-            results: dict[str, CrawlResult] = {}
-            async with AsyncExitStack() as resources:
-                session = await resources.enter_async_context(
-                    GuestSession(config, client=client, download_dir=download_dir)
-                )
-                entry = await session.fetch_page(config.base_url)
-                if "/nginx_auth" in entry.final_url:
-                    # University network authentication is separate from Blackboard:
-                    # retain a guest session after passing the external-access gate.
-                    school = await resources.enter_async_context(
-                        USTCSession(after_login_services=False)
-                    )
-                    page = school.page
-                    assert page is not None
-                    await page.goto(entry.final_url, wait_until="domcontentloaded")
-                    await page.get_by_role("link", name="登录", exact=True).click()
-                    await page.wait_for_url(
-                        re.compile(r"^https://www\.bb\.ustc\.edu\.cn/(?!nginx_auth)"),
-                        wait_until="domcontentloaded",
-                    )
-                    await school.sync_cookies_from_page()
-                    if session._owns_client:
-                        await session.client.aclose()
-                    session.client = school.client
-                    session._owns_client = False
-                for course in config.courses:
-                    logger.info("Crawling Blackboard course %s", course.id)
-                    results[course.id] = await crawl_course(
-                        session,
-                        course,
-                        previous_resources=previous_resources,
-                    )
-                request_count = session.request_count
-
-            store.delete_source_fetches(PAGES_SOURCE)
-            store.delete_source_fetches(RESOURCES_SOURCE)
-            store.delete_source_fetches(CONTENTS_SOURCE)
-            counts = _store_results(store, config=config, results=results)
-            store.put_metadata(
-                {
-                    "blackboard_access_mode": ACCESS_MODE_GUEST,
-                    "blackboard_synced_at": _now(),
-                    "blackboard_course_count": len(config.courses),
-                    "blackboard_request_count": request_count,
-                    "blackboard_content_count": counts["contents"],
-                    "blackboard_page_count": counts["pages"],
-                    "blackboard_indexed_page_count": counts["indexed_pages"],
-                    "blackboard_resource_count": counts["resources"],
-                    "blackboard_public_resource_count": counts["public_resources"],
-                    "blackboard_auth_required_resource_count": counts[
-                        "auth_required_resources"
-                    ],
-                }
+            result = await collect_blackboard(
+                config,
+                previous_resources=load_previous_resources(store),
+                client=client,
+                download_dir=download_dir,
             )
-            logger.info(
-                "Blackboard guest crawl stored %s page(s), %s indexed, "
-                "%s resource(s), %s auth_required",
-                counts["pages"],
-                counts["indexed_pages"],
-                counts["resources"],
-                counts["auth_required_resources"],
-            )
+            with store.transaction():
+                apply_blackboard(store, result)
         finally:
             store.close()
 

@@ -16,18 +16,29 @@ import httpx
 from dotenv import load_dotenv
 from rich.logging import RichHandler
 
+from src.curriculum import finalize_curriculum
+from src.guesses import SQLiteGuessStore
 from src.http import RequestSession
-from src.platforms.bb import make_blackboard
+from src.observed_contracts import (
+    ObservedContractCollector,
+    log_contract_diagnostics,
+    publish_contract_artifacts,
+)
+from src.platforms.bb import (
+    collect_blackboard,
+    make_blackboard,
+)
 from src.platforms.catalog.courses import refresh_course_catalog
 from src.platforms.catalog.groups import refresh_catalog_groups
 from src.platforms.catalog.plans import refresh_study_plans
 from src.platforms.catalog.sections import refresh_catalog_semester_details
-from src.platforms.catalog.semesters import make_curriculum
+from src.platforms.catalog.semesters import refresh_catalog_curriculum
 from src.platforms.catalog.substitutions import refresh_course_substitutions
-from src.platforms.jw import refresh_jw_profiles
+from src.platforms.jw import refresh_jw
 from src.platforms.passport import USTCSession
-from src.platforms.young import make_young_events
+from src.platforms.young import collect_young, make_young_events
 from src.sqlite_store import GUESSES_FILENAME, SNAPSHOT_FILENAME, SQLiteModelStore
+from tools.platform_snapshots import PLATFORMS, write_result
 from tools.room_maps import build_room_maps
 from tools.upstream_schemas import export_upstream_schemas
 
@@ -118,10 +129,10 @@ async def _main() -> None:
         metavar="ID",
         help="Refresh class profiles for this semester (repeatable)",
     )
-    parser.add_argument("--platform", choices=("academic", "jw", "young", "blackboard"))
+    parser.add_argument("--platform", choices=PLATFORMS)
     args = parser.parse_args()
     if args.platform:
-        args.curriculum = args.course_catalog = args.platform == "academic"
+        args.curriculum = args.course_catalog = args.platform == "catalog"
         args.young = args.platform == "young"
         args.blackboard = args.platform == "blackboard"
 
@@ -149,72 +160,106 @@ async def _main() -> None:
     catalog = run_all or args.course_catalog
     sections = catalog or bool(args.section_semester)
     relationships = catalog or args.catalog_relationships
-    run_curriculum = run_all or args.curriculum or args.verify_upstream_contract
-    catalog_only = not (run_curriculum or args.young or args.blackboard)
+    catalog_curriculum = run_all or args.curriculum or args.verify_upstream_contract
+    jw = run_all or args.platform == "jw" or (not args.platform and catalog_curriculum)
+    catalog_only = not (catalog_curriculum or jw or args.young or args.blackboard)
     if not args.platform and not catalog_only:
         static_dir = base_dir / "static"
         shutil.copytree(static_dir, build_dir, dirs_exist_ok=True)
         build_room_maps(static_dir, build_dir)
 
     resources = AsyncExitStack()
-    session_task = None
+    sessions: dict[str, asyncio.Task[RequestSession]] = {}
+    semesters = None
+    contracts = ObservedContractCollector()
 
     authenticated = bool(
         os.getenv("USTC_PASSPORT_USERNAME") and os.getenv("USTC_PASSPORT_PASSWORD")
     )
 
-    async def connect():
+    async def connect(platform: str) -> RequestSession:
         if authenticated:
             return await resources.enter_async_context(
-                USTCSession(catalog_login=args.platform != "jw")
+                USTCSession(
+                    catalog_login=platform == "catalog", jw_login=platform == "jw"
+                )
             )
         client = await resources.enter_async_context(
             httpx.AsyncClient(follow_redirects=True)
         )
         return RequestSession(client=client, page=None)
 
-    async def school_session():
-        nonlocal session_task
-        if session_task is None:
-            session_task = asyncio.create_task(connect())
-        return await session_task
+    async def school_session(platform: str = "catalog") -> RequestSession:
+        if platform not in sessions:
+            sessions[platform] = asyncio.create_task(connect(platform))
+        return await sessions[platform]
 
-    async def run_curriculum_builder():
-        await make_curriculum(
-            verify_upstream_contract=args.verify_upstream_contract,
-            session=await school_session() if authenticated else None,
-        )
+    async def run_catalog_curriculum():
+        nonlocal semesters
+        session = await school_session()
+        with (
+            closing(SQLiteModelStore(build_dir / SNAPSHOT_FILENAME, reset=False)) as db,
+            db.transaction(),
+        ):
+            semesters = await refresh_catalog_curriculum(
+                session,
+                db,
+                verify_upstream_contract=args.verify_upstream_contract,
+                contracts=contracts if not args.platform else None,
+            )
+
+    async def run_jw():
+        session = await school_session("jw")
+        with (
+            closing(SQLiteModelStore(build_dir / SNAPSHOT_FILENAME, reset=False)) as db,
+            db.transaction(),
+        ):
+            await refresh_jw(
+                session,
+                db,
+                verify_upstream_contract=args.verify_upstream_contract,
+                contracts=contracts if not args.platform else None,
+            )
 
     async def run_catalog(refresh):
         session = await school_session()
-        database = SQLiteModelStore(build_dir / SNAPSHOT_FILENAME, reset=False)
-        with closing(database), database.transaction():
-            await refresh(session, database)
+        with (
+            closing(SQLiteModelStore(build_dir / SNAPSHOT_FILENAME, reset=False)) as db,
+            db.transaction(),
+        ):
+            await refresh(session, db)
+
+    async def run_sections(session, db):
+        await refresh_catalog_semester_details(
+            session, db, semester_ids=args.section_semester, semester_response=semesters
+        )
+
+    async def stage_young():
+        write_result(build_dir, "young", await collect_young())
+
+    async def stage_blackboard():
+        cached = build_dir / "blackboard-cache.json"
+        previous = (
+            json.loads(cached.read_text(encoding="utf-8")) if cached.exists() else {}
+        )
+        write_result(
+            build_dir,
+            "blackboard",
+            await collect_blackboard(previous_resources=previous),
+        )
 
     builders: list[tuple[str, Callable[[], Awaitable[None]], tuple[Path, ...]]] = []
-    if run_curriculum:
-        builders.append(
-            (
-                "curriculum",
-                run_curriculum_builder,
-                (
-                    build_dir / SNAPSHOT_FILENAME,
-                    build_dir / GUESSES_FILENAME,
-                    build_dir / "schemas" / "upstream",
-                    base_dir / ".artifacts" / "upstream-contracts",
-                ),
-            )
-        )
+    if catalog_curriculum:
+        builders.append(("catalog_curriculum", run_catalog_curriculum, ()))
+    if jw:
+        builders.append(("jw", run_jw, ()))
     for enabled, name, refresh in (
-        (args.platform == "jw" or run_all, "jw_profiles", refresh_jw_profiles),
         (catalog, "course_catalog", refresh_course_catalog),
         (catalog, "course_substitutions", refresh_course_substitutions),
         (
             sections,
             "section_catalog",
-            partial(
-                refresh_catalog_semester_details, semester_ids=args.section_semester
-            ),
+            run_sections,
         ),
         (
             relationships,
@@ -226,12 +271,12 @@ async def _main() -> None:
         if enabled:
             # Each public collector commits its own validated source or semester.
             builders.append((name, partial(run_catalog, refresh), ()))
-    for name, refresh in (
-        ("young", make_young_events),
-        ("blackboard", make_blackboard),
+    for name, refresh, stage in (
+        ("young", make_young_events, stage_young),
+        ("blackboard", make_blackboard, stage_blackboard),
     ):
         if run_all or getattr(args, name):
-            builders.append((name, refresh, (build_dir / SNAPSHOT_FILENAME,)))
+            builders.append((name, stage if args.platform else refresh, ()))
 
     async with resources:
         results = await _run_builders(
@@ -244,8 +289,30 @@ async def _main() -> None:
     if results and all(result["status"] == "failed" for result in results.values()):
         raise RuntimeError("All selected static builders failed")
 
-    curriculum_succeeded = results.get("curriculum", {}).get("status") == "ok"
-    if not curriculum_succeeded and (args.young or sections or relationships):
+    if (
+        not args.platform
+        and catalog_curriculum
+        and (build_dir / SNAPSHOT_FILENAME).exists()
+    ):
+        with (
+            closing(SQLiteModelStore(build_dir / SNAPSHOT_FILENAME, reset=False)) as db,
+            closing(SQLiteGuessStore(build_dir / GUESSES_FILENAME)) as guesses,
+            db.transaction(),
+        ):
+            finalize_curriculum(db, guesses)
+        if args.verify_upstream_contract:
+            diagnostics = base_dir / ".artifacts" / "upstream-contracts"
+            issues = publish_contract_artifacts(
+                contracts, build_dir / "schemas" / "upstream", diagnostics
+            )
+            log_contract_diagnostics(
+                issues,
+                diagnostics / "contract-report.json",
+                logger=logging.getLogger(__name__),
+            )
+        else:
+            export_upstream_schemas(build_dir / "schemas" / "upstream")
+    elif not args.platform and (args.young or sections or relationships):
         schema_paths = export_upstream_schemas(build_dir / "schemas" / "upstream")
         logging.info("Exported %s upstream JSON schemas", len(schema_paths))
 

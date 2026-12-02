@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import sqlite3
 import tempfile
 import unittest
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -28,10 +29,14 @@ from src.models.blackboard import (
 )
 from src.platforms.bb import (
     BlackboardConfig,
+    BlackboardResult,
     CourseConfig,
     GuestSession,
+    apply_blackboard,
+    collect_blackboard,
     crawl_course,
     guest_login_url,
+    launcher_url,
     load_blackboard_config,
     load_previous_resources,
     make_blackboard,
@@ -194,9 +199,15 @@ class GuestLoginUrlTest(unittest.TestCase):
 class RecordingTransport(httpx.MockTransport):
     """A fixture-backed Blackboard that records every request it is sent."""
 
-    def __init__(self, *, resource_status: dict[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        resource_status: dict[str, int] | None = None,
+        redirect_guest: bool = False,
+    ) -> None:
         self.requests: list[httpx.Request] = []
         self.resource_status = resource_status or {}
+        self.redirect_guest = redirect_guest
         self.conditional_headers: list[dict[str, str]] = []
         super().__init__(self._handle)
 
@@ -206,6 +217,14 @@ class RecordingTransport(httpx.MockTransport):
         query = parse_qs(request.url.query.decode())
 
         if path.startswith("/webapps/login"):
+            if self.redirect_guest:
+                return httpx.Response(
+                    302,
+                    headers={
+                        "location": query["new_loc"][0],
+                        "set-cookie": "session_id=guest-session; Path=/",
+                    },
+                )
             return httpx.Response(
                 200,
                 html="<html><body>guest session established</body></html>",
@@ -373,6 +392,21 @@ class BlackboardCrawlTest(unittest.IsolatedAsyncioTestCase):
             ]
             self.assertEqual(len(attempts), 1)
 
+    async def test_guest_login_redirect_reuses_the_launcher_response(self) -> None:
+        transport = RecordingTransport(redirect_guest=True)
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            session, config = build_session(transport, Path(temporary_dir))
+            async with session:
+                result = await crawl_course(session, config.courses[0])
+
+        launcher = launcher_url(BASE_URL, COURSE_ID)
+        launch_requests = [
+            req for req in transport.requests if str(req.url) == launcher
+        ]
+        self.assertEqual(len(launch_requests), 1)
+        self.assertIn("session_id=guest-session", launch_requests[0].headers["cookie"])
+        self.assertTrue(any(page.indexed for page in result.pages))
+
     async def test_no_request_ever_carries_credentials(self) -> None:
         transport = RecordingTransport()
         with tempfile.TemporaryDirectory() as temporary_dir:
@@ -395,35 +429,67 @@ class BlackboardCrawlTest(unittest.IsolatedAsyncioTestCase):
 
 
 class BlackboardBuilderTest(unittest.IsolatedAsyncioTestCase):
-    async def _build(self, build_dir: Path, download_dir: Path) -> RecordingTransport:
-        transport = RecordingTransport(
+    config = BlackboardConfig(
+        base_url=BASE_URL,
+        courses=(CourseConfig(id=COURSE_ID, name="CUDA"),),
+        request_delay_seconds=0.0,
+        max_retries=0,
+    )
+
+    def _transport(self) -> RecordingTransport:
+        return RecordingTransport(
             resource_status={
                 "/bbcswebdav/pid-12968-dt-content-rid-50851_1/xid-50851_1": 403
             }
         )
-        config = BlackboardConfig(
-            base_url=BASE_URL,
-            courses=(CourseConfig(id=COURSE_ID, name="CUDA"),),
-            request_delay_seconds=0.0,
-            max_retries=0,
-        )
-        client = httpx.AsyncClient(
-            transport=transport, follow_redirects=True, base_url=BASE_URL
-        )
-        with patch("src.platforms.bb.BUILD_DIR", build_dir):
-            await make_blackboard(config, client=client, download_dir=download_dir)
-        await client.aclose()
-        return transport
 
-    async def test_builder_writes_pages_resources_and_counters(self) -> None:
+    async def _build(self, build_dir: Path, download_dir: Path) -> None:
+        async with httpx.AsyncClient(
+            transport=self._transport(), follow_redirects=True, base_url=BASE_URL
+        ) as client:
+            with patch("src.platforms.bb.BUILD_DIR", build_dir):
+                await make_blackboard(
+                    self.config, client=client, download_dir=download_dir
+                )
+
+    async def _collect(
+        self,
+        download_dir: Path,
+        *,
+        previous_resources: Mapping[str, Mapping[str, object]] | None = None,
+    ) -> tuple[BlackboardResult, RecordingTransport]:
+        transport = self._transport()
+        async with httpx.AsyncClient(
+            transport=transport, follow_redirects=True, base_url=BASE_URL
+        ) as client:
+            result = await collect_blackboard(
+                self.config,
+                client=client,
+                download_dir=download_dir,
+                previous_resources=previous_resources,
+            )
+        return result, transport
+
+    def _apply_staged(self, snapshot: Path, result: BlackboardResult) -> None:
+        staged = BlackboardResult.model_validate_json(result.model_dump_json())
+        store = SQLiteModelStore(snapshot, reset=False)
+        try:
+            with store.transaction():
+                apply_blackboard(store, staged)
+        finally:
+            store.close()
+
+    async def test_staged_results_write_pages_resources_and_counters(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)
             build_dir = root / "build"
             build_dir.mkdir()
-            await self._build(build_dir, root / "downloads")
-
             snapshot = build_dir / SNAPSHOT_FILENAME
-            self.assertTrue(snapshot.is_file())
+            with patch("src.platforms.bb.BUILD_DIR", build_dir):
+                result, _ = await self._collect(root / "downloads")
+            self.assertFalse(snapshot.exists())
+            self._apply_staged(snapshot, result)
+
             connection = sqlite3.connect(snapshot)
             try:
                 metadata = dict(
@@ -440,6 +506,7 @@ class BlackboardBuilderTest(unittest.IsolatedAsyncioTestCase):
                 connection.close()
 
             self.assertEqual(metadata["blackboard_access_mode"], ACCESS_MODE_GUEST)
+            self.assertEqual(metadata["blackboard_synced_at"], result.synced_at)
             self.assertEqual(metadata["blackboard_resource_count"], "3")
             self.assertEqual(metadata["blackboard_auth_required_resource_count"], "1")
             self.assertEqual(metadata["blackboard_public_resource_count"], "2")
@@ -469,7 +536,10 @@ class BlackboardBuilderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(previous), 2)
             self.assertTrue(all(record["etag"] for record in previous.values()))
 
-            transport = await self._build(build_dir, download_dir)
+            result, transport = await self._collect(
+                download_dir, previous_resources=json.loads(json.dumps(previous))
+            )
+            self._apply_staged(build_dir / SNAPSHOT_FILENAME, result)
             conditional = [
                 headers for headers in transport.conditional_headers if headers
             ]

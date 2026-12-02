@@ -1,41 +1,48 @@
 import asyncio
+import json
 import unittest
-from datetime import UTC, datetime
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from json import JSONDecodeError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+from sqlalchemy import select
 
+from src.curriculum import (
+    CATALOG_LESSON_URL_PREFIX,
+    ENDED_SEMESTER_CACHE_MAX_AGE,
+    expected_jw_chunks_key,
+    finalize_curriculum,
+    read_metadata,
+    semester_fetches,
+)
+from src.guesses import SQLiteGuessStore
+from src.http import RequestSession
 from src.models.api.catalog_api_teach_lesson_list_for_teach import (
     Course,
+    TeacherAssignmentListItem,
     TeachLessonListItem,
     TeachLessonListResponse,
 )
-from src.models.api.jw_ws_schedule_table_datum import LessonListItem
 from src.models.semester import Semester
 from src.observed_contracts import ObservedContractCollector
 from src.platforms.catalog.semesters import (
-    ENDED_SEMESTER_CACHE_MAX_AGE_SECONDS,
-    _cached_fresh_exam_semester_ids,
-    _cached_fresh_lesson_semester_ids,
+    _cached_semester_ids,
     _collect_semesters,
     _course_ids_by_code_from_response,
-    _curriculum_semesters_to_refresh,
-    _has_cached_jw_schedule,
-    _jw_schedule_expected_chunk_count_key,
-    _refresh_curriculum_semesters,
-    _register_upstream_tables,
     _semester_has_ended,
+    _semesters_to_refresh,
     _store_catalog_exams,
     _store_catalog_semesters,
-    _store_jw_schedule_chunks,
-    _store_semester,
     _stored_course_ids_by_code,
-    make_curriculum,
+    refresh_catalog_curriculum,
 )
+from src.platforms.jw import refresh_jw
 from src.sqlite_store import SQLiteModelStore
+from src.upstream_contracts import CATALOG_EXAMS, CATALOG_LESSONS, JW_SCHEDULES
 
 
 def _semester(
@@ -194,356 +201,299 @@ class CatalogCourseIdentityTest(unittest.TestCase):
             store.close()
 
 
-def _jw_payload(ids: list[int]) -> dict:
+TERM = "201"
+LESSON_ID = 181384
+
+
+def _semester_payload(term: str, *, end: str = "2021-07-01") -> dict:
+    return {
+        "id": int(term),
+        "nameZh": "2020年秋季学期",
+        "code": None,
+        "start": "2020-06-01",
+        "end": end,
+        "isLast": False,
+    }
+
+
+def _lesson_response(lesson_id: int = LESSON_ID) -> TeachLessonListResponse:
+    lesson = _catalog_lesson(lesson_id, course_id=144481, course_code="MATH1001")
+    lesson.teacherAssignmentList = [
+        TeacherAssignmentListItem(cn="样例", en=None, departmentCode=None)
+    ]
+    return TeachLessonListResponse(root=[lesson])
+
+
+def _jw_schedule(ids: list[int]) -> dict:
+    # Anonymized scalar fields replayed from a published JW schedule response.
+    fixture = Path(__file__).parent / "fixtures" / "jw" / "schedule_section.json"
+    result = json.loads(fixture.read_text(encoding="utf-8"))["result"]
+    lesson = result["lessonList"][0]
+    schedule = result["scheduleList"][0]
     return {
         "result": {
-            "lessonList": [
-                dict.fromkeys(LessonListItem.model_fields) | {"id": i} for i in ids
-            ],
-            "scheduleList": [],
-            "scheduleGroupList": [],
+            "lessonList": [lesson | {"id": lesson_id} for lesson_id in ids],
+            "scheduleList": [schedule | {"lessonId": lesson_id} for lesson_id in ids],
+            "scheduleGroupList": result["scheduleGroupList"],
         }
     }
 
 
-class JwScheduleChunkTest(unittest.IsolatedAsyncioTestCase):
-    async def test_records_expected_count_and_accepts_all_successful_chunks(
-        self,
-    ) -> None:
-        store = SQLiteModelStore(":memory:")
-        guesses = MagicMock()
-        try:
-            catalog_fetch_id = store.record_fetch(
-                source="catalog_teach_lesson_list_for_teach",
-                method="GET",
-                url="lesson/401",
-                context={"semester_id": "401"},
-            )
-            store.conn.execute(
-                "CREATE TABLE catalog_teach_lesson_list_for_teach("
-                "store_id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "fetch_id INTEGER NOT NULL)"
-            )
-            store.conn.executemany(
-                "INSERT INTO catalog_teach_lesson_list_for_teach(fetch_id) VALUES(?)",
-                [(catalog_fetch_id,)] * 101,
-            )
-            with patch(
-                "src.platforms.catalog.semesters.fetch_jw_schedule_table_json",
-                new_callable=AsyncMock,
-                side_effect=[_jw_payload(list(range(100))), _jw_payload([100])],
-            ):
-                await _store_jw_schedule_chunks(
-                    session=MagicMock(),
-                    store=store,
-                    guesses=guesses,
-                    contracts=ObservedContractCollector(),
-                    semester_id="401",
-                    catalog_response=TeachLessonListResponse(root=[]),
-                    courses=[
-                        _catalog_lesson(i, course_id=None, course_code=None)
-                        for i in range(101)
-                    ],
+class _Upstream:
+    def __init__(self, *, catalog_id=LESSON_ID, jw_id=LESSON_ID):
+        self.catalog_id = catalog_id
+        self.jw_id = jw_id
+        self.schedule_posts = []
+        self.exam_error = None
+        self.schedule_error = None
+        self.catalog_gets = []
+
+    def catalog(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "catalog.ustc.edu.cn"
+        assert request.method == "GET"
+        path = request.url.path
+        self.catalog_gets.append(path)
+        match path:
+            case "/api/teach/semester/list":
+                result = [_semester_payload(TERM)]
+            case "/api/teach/department/college-tree":
+                result = []
+            case "/api/teach/lesson/list-for-teach/201":
+                result = (
+                    []
+                    if self.catalog_id is None
+                    else _lesson_response(self.catalog_id).model_dump()
                 )
+            case "/api/teach/exam/list/201":
+                if self.exam_error:
+                    raise self.exam_error
+                result = []
+            case _:
+                raise AssertionError(path)
+        return httpx.Response(200, json=result)
 
-            metadata_key = _jw_schedule_expected_chunk_count_key("401")
-            expected_count = store.conn.execute(
-                "SELECT value FROM metadata WHERE key = ?",
-                (metadata_key,),
-            ).fetchone()
-            chunk_size = store.conn.execute(
-                "SELECT value FROM metadata WHERE key = 'jw_schedule_chunk_size'"
-            ).fetchone()
-            complete = _has_cached_jw_schedule(store, "401")
-            store.conn.execute("DELETE FROM metadata WHERE key = ?", (metadata_key,))
-            legacy_complete = _has_cached_jw_schedule(store, "401")
-        finally:
-            store.close()
-
-        self.assertEqual(expected_count, ("2",))
-        self.assertEqual(chunk_size, ("100",))
-        self.assertTrue(complete)
-        self.assertTrue(legacy_complete)
-
-    async def test_missing_chunk_is_not_complete(self) -> None:
-        store = SQLiteModelStore(":memory:")
-        try:
-            store.put_metadata({_jw_schedule_expected_chunk_count_key("401"): 2})
-            store.record_fetch(
-                source="jw_ws_schedule_table_datum",
-                method="POST",
-                url="jw",
-                context={"semester_id": "401", "chunk_index": 0},
-            )
-
-            complete = _has_cached_jw_schedule(store, "401")
-        finally:
-            store.close()
-
-        self.assertFalse(complete)
-
-    async def test_failed_chunk_aborts_refresh_and_is_not_complete(self) -> None:
-        store = SQLiteModelStore(":memory:")
-        guesses = MagicMock()
-        try:
-            with (
-                patch(
-                    "src.platforms.catalog.semesters.fetch_jw_schedule_table_json",
-                    new_callable=AsyncMock,
-                    side_effect=[
-                        _jw_payload(list(range(100))),
-                        JSONDecodeError("non-json", "<html>", 0),
-                    ],
-                ),
-                self.assertRaises(JSONDecodeError),
-            ):
-                await _store_jw_schedule_chunks(
-                    session=MagicMock(),
-                    store=store,
-                    guesses=guesses,
-                    contracts=ObservedContractCollector(),
-                    semester_id="401",
-                    catalog_response=TeachLessonListResponse(root=[]),
-                    courses=[
-                        _catalog_lesson(i, course_id=None, course_code=None)
-                        for i in range(101)
-                    ],
+    def jw(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "jw.ustc.edu.cn"
+        match request.url.path:
+            case "/for-std/course-select":
+                return httpx.Response(
+                    302, headers={"Location": "/for-std/course-select/1"}
                 )
+            case "/for-std/course-select/1":
+                return httpx.Response(200)
+            case "/for-std/lesson-search/index/1":
+                return httpx.Response(
+                    200,
+                    text='<select id="semester"><option value="201">'
+                    "2020年秋季学期</option></select>",
+                )
+            case "/for-std/lesson-search/semester/201/search/1":
+                rows = (
+                    []
+                    if self.jw_id is None
+                    else [
+                        {
+                            "id": self.jw_id,
+                            "code": "MATH1001.1",
+                            "course": {"id": 144481, "code": "MATH1001"},
+                            "semester": {"id": 201, "endDate": "2021-07-01"},
+                            "roomType": None,
+                        }
+                    ]
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": rows,
+                        "_page_": {
+                            "currentPage": 1,
+                            "totalPages": len(rows),
+                            "rowsPerPage": 200,
+                            "rowsInPage": len(rows),
+                            "totalRows": len(rows),
+                        },
+                    },
+                )
+            case "/ws/schedule-table/datum":
+                assert request.method == "POST"
+                ids = [int(id_) for id_ in json.loads(request.content)["lessonIds"]]
+                self.schedule_posts.append(ids)
+                if self.schedule_error:
+                    raise self.schedule_error
+                return httpx.Response(200, json=_jw_schedule(ids))
+            case _:
+                raise AssertionError(request.url.path)
 
-            complete = _has_cached_jw_schedule(store, "401")
-        finally:
-            store.close()
 
-        self.assertFalse(complete)
-
-
-class HistoricalSemesterFetchTest(unittest.IsolatedAsyncioTestCase):
-    async def test_fetches_pre_2021_spring_and_summer_including_empty_lists(self):
-        for semester_id in ("53", "201", "202"):
-            with self.subTest(semester_id=semester_id):
-                store = SQLiteModelStore(":memory:")
-                _register_upstream_tables(store)
-                try:
-                    with (
-                        patch(
-                            "src.platforms.catalog.semesters.fetch_courses_json",
-                            new_callable=AsyncMock,
-                            return_value=[],
-                        ) as lessons,
-                        patch(
-                            "src.platforms.catalog.semesters.fetch_exams_json",
-                            new_callable=AsyncMock,
-                            return_value=[],
-                        ) as exams,
-                        patch(
-                            "src.platforms.catalog.semesters.fetch_jw_schedule_table_json",
-                            new_callable=AsyncMock,
-                        ) as jw,
-                    ):
-                        await _store_semester(
-                            session=MagicMock(),
-                            store=store,
-                            guesses=MagicMock(),
-                            contracts=ObservedContractCollector(),
-                            semester_id=semester_id,
-                            previous_course_ids_by_code={},
-                        )
-                        await _store_catalog_exams(
-                            session=MagicMock(),
-                            store=store,
-                            contracts=ObservedContractCollector(),
-                            semester_id=semester_id,
-                        )
-                    for request in (lessons, exams):
-                        request.assert_awaited_once()
-                        self.assertEqual(
-                            request.await_args_list[0].kwargs["semester_id"],
-                            semester_id,
-                        )
-                    jw.assert_not_awaited()
-                    self.assertEqual(
-                        _cached_fresh_lesson_semester_ids(
-                            store,
-                            [_semester(semester_id)],
-                            now_timestamp=datetime.now(UTC).timestamp(),
-                        ),
-                        {semester_id},
-                    )
-                finally:
-                    store.close()
-
-    async def test_rejects_empty_or_invalid_semester_inventory(self):
-        for payload in (
-            None,
-            [],
-            [
-                {
-                    "id": None,
-                    "nameZh": None,
-                    "code": None,
-                    "start": None,
-                    "end": None,
-                    "isLast": None,
-                }
-            ],
+class CurriculumPublicationTest(unittest.IsolatedAsyncioTestCase):
+    async def _collect(self, upstream, store, *, verify=False):
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(upstream.catalog)
+            ) as catalog,
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(upstream.jw), follow_redirects=True
+            ) as jw,
         ):
-            store = SQLiteModelStore(":memory:")
-            try:
-                with (
-                    patch(
-                        "src.platforms.catalog.semesters.fetch_semesters_json",
-                        AsyncMock(return_value=payload),
-                    ),
-                    self.assertRaises(ValueError),
-                ):
-                    await _store_catalog_semesters(
-                        MagicMock(), store, ObservedContractCollector()
-                    )
-                self.assertEqual(
-                    store.conn.execute(
-                        "SELECT COUNT(*) FROM upstream_fetches"
-                    ).fetchone()[0],
-                    0,
+            with store.transaction():
+                await refresh_catalog_curriculum(
+                    RequestSession(client=catalog, page=None),
+                    store,
+                    verify_upstream_contract=verify,
                 )
-            finally:
-                store.close()
+                await refresh_jw(
+                    RequestSession(client=jw, page=None),
+                    store,
+                    verify_upstream_contract=verify,
+                )
 
-    async def test_failed_jw_chunk_removes_partial_semester_and_can_retry(self):
-        store = SQLiteModelStore(":memory:")
-        _register_upstream_tables(store)
-        guesses = MagicMock()
-        payload = [
-            _catalog_lesson(i, course_id=10, course_code="A").model_dump()
-            for i in range(1, 102)
-        ]
-        try:
+    async def test_source_data_parity_and_guesses_are_published_together(self):
+        upstream = _Upstream()
+        with (
+            TemporaryDirectory() as directory,
+            closing(SQLiteModelStore(":memory:")) as store,
+            closing(SQLiteGuessStore(Path(directory) / "guesses.sqlite")) as guesses,
+        ):
+            await self._collect(upstream, store)
+            finalize_curriculum(store, guesses)
+            metadata = read_metadata(store)
+            self.assertEqual(metadata["curriculum_fetch_status"], "complete")
+            self.assertEqual(metadata["curriculum_successful_semester_ids"], TERM)
+            self.assertEqual(metadata[expected_jw_chunks_key(TERM)], "1")
+            self.assertEqual(upstream.schedule_posts, [[LESSON_ID]])
+            rows = guesses.session.connection().exec_driver_sql(
+                "SELECT lesson_id, teacherId FROM teacher_section_guesses"
+            )
+            self.assertEqual(rows.all(), [(LESSON_ID, 27)])
+
+    async def test_empty_rosters_publish_without_schedule_posts(self):
+        upstream = _Upstream(catalog_id=None, jw_id=None)
+        with (
+            TemporaryDirectory() as directory,
+            closing(SQLiteModelStore(":memory:")) as store,
+            closing(SQLiteGuessStore(Path(directory) / "guesses.sqlite")) as guesses,
+        ):
+            await self._collect(upstream, store)
+            finalize_curriculum(store, guesses)
+            metadata = read_metadata(store)
+            self.assertEqual(metadata["curriculum_fetch_status"], "complete")
+            self.assertEqual(metadata[expected_jw_chunks_key(TERM)], "0")
+            self.assertEqual(upstream.schedule_posts, [])
+
+    async def test_divergence_discards_partial_curriculum_even_with_same_chunk_count(
+        self,
+    ):
+        upstream = _Upstream(jw_id=LESSON_ID + 1)
+        with (
+            TemporaryDirectory() as directory,
+            closing(SQLiteModelStore(":memory:")) as store,
+            closing(SQLiteGuessStore(Path(directory) / "guesses.sqlite")) as guesses,
+        ):
+            await self._collect(upstream, store)
+            finalize_curriculum(store, guesses)
+            metadata = read_metadata(store)
+            self.assertEqual(upstream.schedule_posts, [[LESSON_ID + 1]])
+            self.assertEqual(metadata["curriculum_unavailable_semester_ids"], TERM)
+            self.assertNotIn(expected_jw_chunks_key(TERM), metadata)
+            self.assertEqual(semester_fetches(store, CATALOG_LESSONS), {})
+            self.assertFalse(semester_fetches(store, JW_SCHEDULES)[TERM][0].ok)
+            for name in (CATALOG_LESSONS, f"{JW_SCHEDULES}_result_lessonList"):
+                lessons = store.table(name)
+                self.assertEqual(store.session.scalars(select(lessons.c.id)).all(), [])
+
+    async def test_restores_one_known_pair_after_transient_schedule_failure(self):
+        upstream = _Upstream()
+        with (
+            TemporaryDirectory() as directory,
+            closing(SQLiteModelStore(":memory:")) as store,
+            closing(SQLiteGuessStore(Path(directory) / "guesses.sqlite")) as guesses,
+        ):
+            await self._collect(upstream, store)
+            original_schedule = semester_fetches(store, JW_SCHEDULES)[TERM]
+            upstream.catalog_id += 1
+            upstream.schedule_error = httpx.ConnectError("offline")
+            await self._collect(upstream, store, verify=True)
+            self.assertEqual(
+                semester_fetches(store, JW_SCHEDULES)[TERM], original_schedule
+            )
+
+            def restore_previous(terms: set[str]) -> None:
+                self.assertEqual(terms, {TERM})
+                context = {"semester_id": TERM}
+                store.delete_source_fetches(
+                    CATALOG_LESSONS, context=f"semester_id={TERM}"
+                )
+                store.store_fetched_response(
+                    CATALOG_LESSONS,
+                    f"{CATALOG_LESSON_URL_PREFIX}/{TERM}",
+                    _lesson_response(),
+                    context=context,
+                    row_context=context,
+                )
+
+            finalize_curriculum(store, guesses, restore_previous=restore_previous)
+            metadata = read_metadata(store)
+            self.assertEqual(metadata["curriculum_fetch_status"], "complete")
+            self.assertEqual(metadata["curriculum_retained_semester_ids"], TERM)
+
+    async def test_retries_failed_exams_without_reloading_complete_history(self):
+        upstream = _Upstream()
+        upstream.exam_error = httpx.ReadTimeout("timed out")
+        with (
+            TemporaryDirectory() as directory,
+            closing(SQLiteModelStore(":memory:")) as store,
+            closing(SQLiteGuessStore(Path(directory) / "guesses.sqlite")) as guesses,
+        ):
+            await self._collect(upstream, store)
+            finalize_curriculum(store, guesses)
+            self.assertEqual(
+                read_metadata(store)["catalog_exam_unavailable_semester_ids"], TERM
+            )
+            upstream.exam_error = None
+            upstream.catalog_gets.clear()
+            upstream.schedule_posts.clear()
+            await self._collect(upstream, store)
+            finalize_curriculum(store, guesses)
+            self.assertNotIn(
+                "/api/teach/lesson/list-for-teach/201", upstream.catalog_gets
+            )
+            self.assertIn("/api/teach/exam/list/201", upstream.catalog_gets)
+            self.assertEqual(upstream.schedule_posts, [])
+            self.assertEqual(
+                read_metadata(store)["curriculum_fetch_status"], "complete"
+            )
+
+    async def test_invalid_schedule_json_aborts_transaction(self):
+        upstream = _Upstream()
+        upstream.schedule_error = JSONDecodeError("not JSON", "<html>", 0)
+        with closing(SQLiteModelStore(":memory:")) as store:
+            with self.assertRaises(JSONDecodeError):
+                await self._collect(upstream, store)
+            self.assertEqual(semester_fetches(store, JW_SCHEDULES), {})
+
+
+class CatalogCollectionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_empty_or_invalid_semester_inventory(self):
+        samples = (
+            [],
+            [_semester_payload(TERM), _semester_payload(TERM)],
+            [_semester_payload("0")],
+        )
+        for payload in samples:
             with (
+                self.subTest(payload=payload),
+                closing(SQLiteModelStore(":memory:")) as store,
                 patch(
-                    "src.platforms.catalog.semesters.fetch_courses_json",
+                    "src.platforms.catalog.semesters.fetch_semesters_json",
                     AsyncMock(return_value=payload),
                 ),
-                patch(
-                    "src.platforms.catalog.semesters.fetch_jw_schedule_table_json",
-                    AsyncMock(
-                        side_effect=[
-                            _jw_payload(list(range(1, 101))),
-                            httpx.ConnectError("connection failed"),
-                        ]
-                    ),
-                ),
+                self.assertRaises(ValueError),
             ):
-                await _store_semester(
-                    session=MagicMock(),
-                    store=store,
-                    guesses=guesses,
-                    contracts=ObservedContractCollector(),
-                    semester_id="201",
-                    previous_course_ids_by_code={},
+                await _store_catalog_semesters(
+                    MagicMock(), store, ObservedContractCollector()
                 )
-            self.assertEqual(
-                store.conn.execute(
-                    "SELECT source,ok,context FROM upstream_fetches"
-                ).fetchall(),
-                [("jw_ws_schedule_table_datum", 0, "semester_id=201")],
-            )
-            self.assertEqual(
-                store.conn.execute(
-                    "SELECT COUNT(*) FROM catalog_teach_lesson_list_for_teach"
-                ).fetchone()[0],
-                0,
-            )
-            self.assertEqual(
-                store.conn.execute(
-                    "SELECT COUNT(*) FROM jw_ws_schedule_table_datum_result_lessonList"
-                ).fetchone()[0],
-                0,
-            )
-            self.assertFalse(_has_cached_jw_schedule(store, "201"))
-            with patch(
-                "src.platforms.catalog.semesters.fetch_courses_json",
-                AsyncMock(return_value=[]),
-            ):
-                await _store_semester(
-                    session=MagicMock(),
-                    store=store,
-                    guesses=guesses,
-                    contracts=ObservedContractCollector(),
-                    semester_id="201",
-                    previous_course_ids_by_code={},
-                )
-            self.assertEqual(
-                _cached_fresh_lesson_semester_ids(
-                    store,
-                    [_semester("201")],
-                    now_timestamp=datetime.now(UTC).timestamp(),
-                ),
-                {"201"},
-            )
-            self.assertEqual(
-                store.conn.execute(
-                    "SELECT COUNT(*) FROM upstream_fetches WHERE ok=0"
-                ).fetchone()[0],
-                0,
-            )
-        finally:
-            store.close()
 
-    async def test_transport_errors_are_declared_but_local_protocol_errors_abort(self):
-        for error in (
-            httpx.ConnectError("connection failed"),
-            httpx.ReadError("reset"),
-            httpx.RemoteProtocolError("peer closed"),
-        ):
-            store = SQLiteModelStore(":memory:")
-            _register_upstream_tables(store)
-            try:
-                with patch(
-                    "src.platforms.catalog.semesters.fetch_courses_json",
-                    AsyncMock(side_effect=error),
-                ):
-                    await _store_semester(
-                        session=MagicMock(),
-                        store=store,
-                        guesses=MagicMock(),
-                        contracts=ObservedContractCollector(),
-                        semester_id="201",
-                        previous_course_ids_by_code={},
-                    )
-                self.assertEqual(
-                    store.conn.execute(
-                        "SELECT source,ok FROM upstream_fetches"
-                    ).fetchall(),
-                    [("catalog_teach_lesson_list_for_teach", 0)],
-                )
-            finally:
-                store.close()
-        store = SQLiteModelStore(":memory:")
-        try:
-            with (
-                patch(
-                    "src.platforms.catalog.semesters.fetch_courses_json",
-                    AsyncMock(side_effect=httpx.LocalProtocolError("invalid request")),
-                ),
-                self.assertRaises(httpx.LocalProtocolError),
-            ):
-                await _store_semester(
-                    session=MagicMock(),
-                    store=store,
-                    guesses=MagicMock(),
-                    contracts=ObservedContractCollector(),
-                    semester_id="201",
-                    previous_course_ids_by_code={},
-                )
-            self.assertEqual(
-                store.conn.execute("SELECT COUNT(*) FROM upstream_fetches").fetchone()[
-                    0
-                ],
-                0,
-            )
-        finally:
-            store.close()
-
-    async def test_unavailable_exams_are_recorded_as_failed_not_empty(self):
+    async def test_unavailable_exams_are_recorded_as_failed(self):
         request = httpx.Request(
             "GET", "https://catalog.ustc.edu.cn/api/teach/exam/list/201"
         )
@@ -557,393 +507,106 @@ class HistoricalSemesterFetchTest(unittest.IsolatedAsyncioTestCase):
                 response=httpx.Response(502, request=request),
             ),
         ):
-            store = SQLiteModelStore(":memory:")
-            try:
-                with patch(
-                    "src.platforms.catalog.semesters.fetch_exams_json",
-                    AsyncMock(side_effect=error),
-                ):
-                    await _store_catalog_exams(
-                        session=MagicMock(),
-                        store=store,
-                        contracts=ObservedContractCollector(),
-                        semester_id="201",
-                    )
-                self.assertEqual(
-                    store.conn.execute("SELECT ok FROM upstream_fetches").fetchall(),
-                    [(0,)],
-                )
-                self.assertEqual(
-                    _cached_fresh_exam_semester_ids(
-                        store,
-                        [_semester("201")],
-                        now_timestamp=datetime.now(UTC).timestamp(),
-                    ),
-                    set(),
-                )
-            finally:
-                store.close()
-
-    async def test_invalid_exam_response_still_aborts(self):
-        store = SQLiteModelStore(":memory:")
-        try:
             with (
+                self.subTest(error=error),
+                closing(SQLiteModelStore(":memory:")) as store,
                 patch(
                     "src.platforms.catalog.semesters.fetch_exams_json",
-                    AsyncMock(return_value=None),
+                    AsyncMock(side_effect=error),
                 ),
-                self.assertRaises(ValueError),
             ):
                 await _store_catalog_exams(
                     session=MagicMock(),
                     store=store,
                     contracts=ObservedContractCollector(),
-                    semester_id="201",
+                    semester_id=TERM,
                 )
-            self.assertEqual(
-                store.conn.execute("SELECT COUNT(*) FROM upstream_fetches").fetchone()[
-                    0
-                ],
-                0,
-            )
-        finally:
-            store.close()
+                self.assertFalse(semester_fetches(store, CATALOG_EXAMS)[TERM][0].ok)
+                self.assertEqual(
+                    _cached_semester_ids(store, CATALOG_EXAMS, datetime.now(UTC)), set()
+                )
 
-    async def test_rejects_incomplete_or_wrong_jw_lesson_ids(self):
-        for payload in (
-            {"result": None},
-            _jw_payload([]),
-            _jw_payload([2]),
-            _jw_payload([1, 1]),
+    async def test_invalid_exam_response_still_aborts(self):
+        with (
+            closing(SQLiteModelStore(":memory:")) as store,
+            patch(
+                "src.platforms.catalog.semesters.fetch_exams_json",
+                AsyncMock(return_value=None),
+            ),
+            self.assertRaises(ValueError),
         ):
-            store = SQLiteModelStore(":memory:")
-            try:
-                with (
-                    patch(
-                        "src.platforms.catalog.semesters.fetch_jw_schedule_table_json",
-                        AsyncMock(return_value=payload),
-                    ),
-                    self.assertRaises(ValueError),
-                ):
-                    await _store_jw_schedule_chunks(
-                        session=MagicMock(),
-                        store=store,
-                        guesses=MagicMock(),
-                        contracts=ObservedContractCollector(),
-                        semester_id="201",
-                        catalog_response=TeachLessonListResponse(root=[]),
-                        courses=[_catalog_lesson(1, course_id=None, course_code=None)],
-                    )
-                self.assertFalse(_has_cached_jw_schedule(store, "201"))
-            finally:
-                store.close()
+            await _store_catalog_exams(
+                session=MagicMock(),
+                store=store,
+                contracts=ObservedContractCollector(),
+                semester_id=TERM,
+            )
 
-
-class CurriculumRefreshTest(unittest.IsolatedAsyncioTestCase):
     async def test_fatal_collection_cancels_requests_before_rollback(self):
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
         async def collect(semester):
-            if semester.id == "1":
-                await started.wait()
-                raise ValueError("incompatible response")
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cancelled.set()
+            if semester.id == "201":
+                try:
+                    started.set()
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            await started.wait()
+            raise ValueError("broken response")
 
-        with self.assertRaisesRegex(ValueError, "incompatible response"):
+        with self.assertRaisesRegex(ValueError, "broken response"):
             await _collect_semesters(
-                [_semester("1"), _semester("2")], collect, description="test"
+                [_semester("201"), _semester("202")], collect, description="test"
             )
         self.assertTrue(cancelled.is_set())
 
-    async def test_retries_failed_exams_without_refetching_fresh_lesson_cache(self):
-        semesters = [
-            dict(
-                id=i,
-                nameZh=f"semester {i}",
-                code=str(i),
-                start="2021-01-01",
-                end="2021-07-01",
-                isLast=False,
-            )
-            for i in (53, 201, 202)
-        ]
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            with (
-                patch("src.platforms.catalog.semesters.BUILD_DIR", root),
-                patch("src.platforms.catalog.semesters.BASE_DIR", root),
-                patch("src.platforms.catalog.semesters.USTCSession"),
-                patch(
-                    "src.platforms.catalog.semesters.fetch_semesters_json",
-                    AsyncMock(return_value=semesters),
-                ),
-                patch(
-                    "src.platforms.catalog.semesters.fetch_departments_json",
-                    AsyncMock(return_value=[]),
-                ),
-                patch(
-                    "src.platforms.catalog.semesters.fetch_courses_json",
-                    AsyncMock(return_value=[]),
-                ) as lessons,
-                patch(
-                    "src.platforms.catalog.semesters.fetch_exams_json",
-                    AsyncMock(side_effect=[[], httpx.ReadTimeout("timed out"), []]),
-                ) as exams,
-                patch(
-                    "src.platforms.catalog.semesters.publish_contract_artifacts",
-                    return_value=[],
-                ),
-            ):
-                await make_curriculum()
-                store = SQLiteModelStore(root / "life-ustc-static.sqlite", reset=False)
-                try:
-                    metadata = dict(
-                        store.conn.execute("SELECT key, value FROM metadata")
-                    )
-                    self.assertEqual(metadata["selected_semester_ids"], "53,201,202")
-                    self.assertEqual(
-                        metadata["catalog_exam_unavailable_semester_ids"], "201"
-                    )
-                    self.assertEqual(
-                        metadata["catalog_exam_successful_semester_ids"], "53,202"
-                    )
-                    self.assertEqual(
-                        metadata["curriculum_fetch_status"],
-                        "partial_sources_unavailable",
-                    )
-                finally:
-                    store.close()
-                lessons.reset_mock()
-                exams.reset_mock(side_effect=True)
-                exams.return_value = []
-                await make_curriculum()
-                lessons.assert_not_awaited()
-                exams.assert_awaited_once()
-                self.assertEqual(exams.await_args_list[0].kwargs["semester_id"], "201")
-                store = SQLiteModelStore(root / "life-ustc-static.sqlite", reset=False)
-                try:
-                    metadata = dict(
-                        store.conn.execute("SELECT key, value FROM metadata")
-                    )
-                    self.assertEqual(
-                        metadata["catalog_exam_unavailable_semester_ids"], ""
-                    )
-                    self.assertEqual(
-                        metadata["catalog_exam_refreshed_semester_ids"], "201"
-                    )
-                    self.assertEqual(metadata["refreshed_semester_ids"], "")
-                    self.assertEqual(metadata["curriculum_fetch_status"], "complete")
-                    self.assertEqual(
-                        store.conn.execute(
-                            "SELECT COUNT(*) FROM upstream_fetches WHERE ok=0"
-                        ).fetchone()[0],
-                        0,
-                    )
-                finally:
-                    store.close()
-
 
 class SemesterCacheTest(unittest.TestCase):
-    def test_semester_has_ended_only_when_end_date_is_before_now(self) -> None:
-        self.assertTrue(_semester_has_ended(_semester("221", end_date=100), 101))
-        self.assertFalse(_semester_has_ended(_semester("441", end_date=100), 100))
-        self.assertFalse(_semester_has_ended(_semester("latest", end_date=0), 100))
-
-    def test_refreshes_unended_or_missing_cached_semesters(self) -> None:
-        semesters = [
-            _semester("221", end_date=100),
-            _semester("241", end_date=100),
-            _semester("441", end_date=300),
-            _semester("461", end_date=400),
-        ]
-
-        refreshed = _refresh_curriculum_semesters(
-            semesters,
-            cached_semester_ids={"221", "441"},
-            now_timestamp=200,
-        )
-
-        self.assertEqual([semester.id for semester in refreshed], ["241", "441", "461"])
-
-    def test_contract_verification_refreshes_every_selected_semester(self) -> None:
-        semesters = [
-            _semester("221", end_date=100),
-            _semester("461", end_date=400),
-        ]
-
-        refreshed = _curriculum_semesters_to_refresh(
-            semesters,
-            cached_semester_ids={"221", "461"},
-            now_timestamp=500,
-            verify_upstream_contract=True,
-        )
-
-        self.assertEqual(refreshed, semesters)
-
-    def test_cached_fresh_lesson_semester_ids_require_lesson_jw_and_exam_when_needed(
-        self,
-    ) -> None:
-        store = SQLiteModelStore(":memory:")
-        try:
-            lesson_221 = store.record_fetch(
-                source="catalog_teach_lesson_list_for_teach",
-                method="GET",
-                url="lesson/221",
-                context={"semester_id": "221"},
-            )
-            store.record_fetch(
-                source="jw_ws_schedule_table_datum",
-                method="POST",
-                url="jw",
-                context={"semester_id": "221", "chunk_index": 0},
-            )
-            store.record_fetch(
-                source="catalog_teach_lesson_list_for_teach",
-                method="GET",
-                url="lesson/381",
-                context={"semester_id": "381"},
-            )
-            store.record_fetch(
-                source="jw_ws_schedule_table_datum",
-                method="POST",
-                url="jw",
-                context={"semester_id": "381", "chunk_index": 0},
-            )
-            store.record_fetch(
-                source="catalog_teach_lesson_list_for_teach",
-                method="GET",
-                url="lesson/401",
-                context={"semester_id": "401"},
-            )
-            store.record_fetch(
-                source="catalog_teach_exam_list",
-                method="GET",
-                url="exam/401",
-                context={"semester_id": "401"},
-            )
-            store.record_fetch(
-                source="jw_ws_schedule_table_datum",
-                method="POST",
-                url="jw",
-                context={"semester_id": "401", "chunk_index": 0},
-            )
-            store.record_fetch(
-                source="catalog_teach_lesson_list_for_teach",
-                method="GET",
-                url="lesson/421",
-                context={"semester_id": "421"},
-            )
-            store.record_fetch(
-                source="jw_ws_schedule_table_datum",
-                method="POST",
-                url="jw",
-                context={"semester_id": "421", "chunk_index": 0},
-                ok=False,
-                error="non-json",
-            )
-            for semester_id in ("221", "381", "401", "421"):
-                store.put_metadata(
-                    {_jw_schedule_expected_chunk_count_key(semester_id): 1}
-                )
-
-            cached = _cached_fresh_lesson_semester_ids(
-                store,
-                [
-                    _semester("221"),
-                    _semester("381"),
-                    _semester("401"),
-                    _semester("421"),
-                ],
-                now_timestamp=datetime.now(UTC).timestamp(),
-            )
-
-            self.assertEqual(cached, {"221", "381", "401"})
+    def test_refreshes_unended_stale_and_missing_semesters(self):
+        historical = _semester("201", end_date=100)
+        missing = _semester("401", end_date=100)
+        current = _semester("461", end_date=200)
+        semesters = [historical, missing, current]
+        self.assertTrue(_semester_has_ended(historical, 101))
+        self.assertFalse(_semester_has_ended(historical, 100))
+        self.assertFalse(_semester_has_ended(_semester("100"), 101))
+        for verify, expected in ((False, [missing, current]), (True, semesters)):
             self.assertEqual(
-                _cached_fresh_exam_semester_ids(
-                    store,
-                    [_semester("221"), _semester("381"), _semester("401")],
-                    now_timestamp=datetime.now(UTC).timestamp(),
+                _semesters_to_refresh(
+                    semesters,
+                    cached_semester_ids={historical.id, current.id},
+                    now_timestamp=101,
+                    verify_upstream_contract=verify,
                 ),
-                {"401"},
+                expected,
             )
-            self.assertIsInstance(lesson_221, int)
-        finally:
-            store.close()
 
-    def test_stale_exam_refreshes_independently_of_fresh_catalog_and_schedule(self):
-        now = datetime.now(UTC).timestamp()
-        store = SQLiteModelStore(":memory:")
-        try:
-            for source in (
-                "catalog_teach_lesson_list_for_teach",
-                "catalog_teach_exam_list",
-                "jw_ws_schedule_table_datum",
-            ):
-                context = {"semester_id": "201"}
-                if source == "jw_ws_schedule_table_datum":
-                    context["chunk_index"] = 0
+    def test_historical_cache_age_is_independent_per_catalog_source(self):
+        now = datetime.now(UTC)
+        with closing(SQLiteModelStore(":memory:")) as store:
+            for source in (CATALOG_LESSONS, CATALOG_EXAMS):
                 store.record_fetch(
-                    source=source, method="GET", url="test", context=context
+                    source=source,
+                    method="GET",
+                    url="test",
+                    context={"semester_id": TERM},
                 )
-            store.put_metadata({_jw_schedule_expected_chunk_count_key("201"): 1})
-            store.conn.execute(
-                "UPDATE upstream_fetches SET fetched_at=?",
-                (datetime.fromtimestamp(now - 1, UTC).isoformat(),),
-            )
-            semesters = [_semester("201", end_date=1)]
             self.assertEqual(
-                _cached_fresh_exam_semester_ids(store, semesters, now_timestamp=now),
-                {"201"},
-            )
-            store.conn.execute(
-                "UPDATE upstream_fetches SET fetched_at=? "
-                "WHERE source='catalog_teach_exam_list'",
-                (
-                    datetime.fromtimestamp(
-                        now - ENDED_SEMESTER_CACHE_MAX_AGE_SECONDS, UTC
-                    ).isoformat(),
+                _cached_semester_ids(
+                    store, CATALOG_LESSONS, now + timedelta(seconds=1)
                 ),
-            )
-            cached_lessons = _cached_fresh_lesson_semester_ids(
-                store, semesters, now_timestamp=now
-            )
-            cached_exams = _cached_fresh_exam_semester_ids(
-                store, semesters, now_timestamp=now
-            )
-            self.assertEqual(cached_lessons, {"201"})
-            self.assertEqual(cached_exams, set())
-            self.assertEqual(
-                _refresh_curriculum_semesters(
-                    semesters, cached_semester_ids=cached_lessons, now_timestamp=now
-                ),
-                [],
+                {TERM},
             )
             self.assertEqual(
-                _refresh_curriculum_semesters(
-                    semesters, cached_semester_ids=cached_exams, now_timestamp=now
+                _cached_semester_ids(
+                    store,
+                    CATALOG_EXAMS,
+                    now + ENDED_SEMESTER_CACHE_MAX_AGE + timedelta(seconds=1),
                 ),
-                semesters,
-            )
-            store.conn.execute(
-                "UPDATE upstream_fetches SET fetched_at=? "
-                "WHERE source='jw_ws_schedule_table_datum'",
-                (
-                    datetime.fromtimestamp(
-                        now - ENDED_SEMESTER_CACHE_MAX_AGE_SECONDS, UTC
-                    ).isoformat(),
-                ),
-            )
-            self.assertEqual(
-                _cached_fresh_lesson_semester_ids(store, semesters, now_timestamp=now),
                 set(),
             )
-        finally:
-            store.close()
 
 
 if __name__ == "__main__":
