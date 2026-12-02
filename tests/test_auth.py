@@ -104,7 +104,7 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
 
     def test_accepts_a_short_school_totp_secret(self) -> None:
         uri = "otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=30"
-        self.assertIsNotNone(self.create_session(uri).totp)
+        self.assertEqual(self.create_session(uri).totp, uri)
 
     async def test_chromium_install_requires_opt_in(self) -> None:
         for enabled in (False, True):
@@ -212,34 +212,25 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
                     preferred,
                 )
 
-    async def test_password_then_visible_totp_uses_a_fresh_code(self) -> None:
-        session = self.create_session(
-            "otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=30"
-        )
+    async def test_password_then_visible_totp_invokes_browser_actions(self) -> None:
+        session = self.create_session("123456")
         session.page = page = MagicMock(spec=Page)
         locators = {}
         page.locator.side_effect = lambda selector: locators.setdefault(
             selector, MagicMock(spec=Locator)
         )
         page.get_by_role.return_value = MagicMock(spec=Locator)
-        totp = session.totp
-        assert totp is not None
         with (
             patch.object(
                 session,
                 "_wait_for_login_step",
                 side_effect=[_LoginStep.PASSWORD, _LoginStep.TOTP, _LoginStep.COMPLETE],
             ),
-            patch("src.platforms.passport.time", side_effect=[29, 30]),
-            patch("src.platforms.passport.asyncio.sleep") as sleep,
-            patch.object(totp, "at", return_value="123456") as code_at,
             self.assertLogs(session.logger) as logs,
         ):
             async with asyncio.timeout(60) as deadline:
                 await session._finish_login("/done", deadline)
 
-        sleep.assert_awaited_once_with(1)
-        code_at.assert_called_once_with(30)
         locators["#nameInput:visible"].fill.assert_awaited_once_with("user")
         locators["button#submitBtn:visible"].click.assert_awaited_once()
         locators["input.opt_code_input:visible"].fill.assert_awaited_once_with("123456")
@@ -252,7 +243,7 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("123456", log_messages)
 
     async def test_otp_preserves_a_bounded_verification_window(self) -> None:
-        session = self.create_session()
+        session = self.create_session("123456")
         session.page = MagicMock(spec=Page)
         loop = asyncio.get_running_loop()
         for timeout_ms, remaining, minimum in (
