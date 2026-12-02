@@ -96,12 +96,16 @@ async def login(
                         for k, values in action["headers"].items()
                         for v in values
                     ]
+                    cookie = next((v for k, v in headers if k.lower() == "cookie"), "")
+                    if not cookie:
+                        headers.append(("Cookie", ""))
                     async with client.stream(
                         action["method"],
                         action["url"],
                         headers=headers,
                         content=base64.b64decode(action.get("body") or ""),
                         follow_redirects=False,
+                        extensions={"portal_cookie_header": cookie},
                     ) as response:
                         body = bytearray()
                         async for chunk in response.aiter_bytes():

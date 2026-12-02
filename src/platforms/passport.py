@@ -30,6 +30,13 @@ def _create_request_http_client(
     )
 
     async def apply_cookie_scope(request: httpx.Request) -> None:
+        if "portal_cookie_header" in request.extensions:
+            # The Go protocol owns auth cookies, including local invalidation
+            # of Gate's old identity session. Do not restore it from this jar.
+            request.headers.pop("cookie", None)
+            if cookie := request.extensions["portal_cookie_header"]:
+                request.headers["cookie"] = cookie
+            return
         # HTTPX copies cookies into a default-policy jar when building requests.
         request.headers.pop("cookie", None)
         cookies.set_cookie_header(request)

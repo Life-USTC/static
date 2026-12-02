@@ -11,6 +11,36 @@ from src.platforms.portal_login import allowed_navigation, login
 
 
 class PortalLoginTest(unittest.IsolatedAsyncioTestCase):
+    async def test_helper_cookie_invalidation_overrides_httpx_mirror(self):
+        requests = []
+        factory = httpx.AsyncClient
+        with patch(
+            "src.platforms.passport.httpx.AsyncClient",
+            side_effect=lambda **kwargs: factory(
+                transport=httpx.MockTransport(
+                    lambda request: requests.append(request) or httpx.Response(200)
+                ),
+                **kwargs,
+            ),
+        ):
+            client = _create_request_http_client(
+                cookies=httpx.Cookies(), user_agent="fixture"
+            )
+        async with client:
+            client.cookies.set(
+                "SESSION", "previous-identity", domain="id.ustc.edu.cn", path="/gate/"
+            )
+            for cookie in ("", "SESSION=new-identity"):
+                await client.get(
+                    "https://id.ustc.edu.cn/gate/getUser",
+                    headers={"Cookie": cookie},
+                    extensions={"portal_cookie_header": cookie},
+                )
+            await client.get("https://id.ustc.edu.cn/gate/getUser")
+        self.assertNotIn("cookie", requests[0].headers)
+        self.assertEqual(requests[1].headers["cookie"], "SESSION=new-identity")
+        self.assertEqual(requests[2].headers["cookie"], "SESSION=previous-identity")
+
     async def test_real_helper_uses_http_and_preserves_cookie_scope(self):
         calls = []
 
