@@ -165,16 +165,17 @@ def _render_room_map(
     polygon: list[tuple[int, int]],
 ) -> None:
     with Image.open(source_file) as source:
-        image = source.convert("RGBA")
+        image = Image.new("RGBA", source.size, "white")
+        image.alpha_composite(source.convert("RGBA"))
 
     overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     draw.polygon(polygon, fill=HIGHLIGHT_FILL)
     outline = polygon + [polygon[0]]
     draw.line(outline, fill=HIGHLIGHT_OUTLINE, width=HIGHLIGHT_WIDTH, joint="curve")
-    rendered = Image.alpha_composite(image, overlay).convert("RGB")
+    image.alpha_composite(overlay)
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    rendered.save(output_file, format="PNG", compress_level=9)
+    image.convert("RGB").save(output_file, format="PNG", compress_level=9)
 
 
 def build_room_maps(
