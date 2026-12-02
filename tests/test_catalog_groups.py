@@ -2,6 +2,8 @@ import json
 import unittest
 from unittest.mock import AsyncMock, Mock
 
+from sqlalchemy.exc import IntegrityError
+
 from src.http import RequestSession
 from src.platforms.catalog.groups import (
     CATALOG_GROUP_ENDPOINTS,
@@ -109,3 +111,15 @@ class CatalogGroupsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.read(f"SELECT route_key FROM {CATALOG_GROUP_ENTRIES}"), [("math",)]
         )
+
+    async def test_member_insert_failure_rolls_back_catalog_groups(self) -> None:
+        await refresh_catalog_groups(self.session, self.store)
+        self.store.conn.execute(
+            f"CREATE TRIGGER reject_member BEFORE INSERT ON {CATALOG_GROUP_MEMBERS} "
+            "BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END"
+        )
+        previous = list(self.store.conn.iterdump())
+        self.payload = {"新分组": [{"number": "009999"}]}
+        with self.assertRaisesRegex(IntegrityError, "fixture write failure"):
+            await refresh_catalog_groups(self.session, self.store)
+        self.assertEqual(list(self.store.conn.iterdump()), previous)
