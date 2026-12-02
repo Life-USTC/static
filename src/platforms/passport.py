@@ -196,30 +196,6 @@ class USTCSession:
 
     async def _finish_login(self, target: str, deadline: asyncio.Timeout) -> None:
         success = re.compile(target)
-        username = self.page.locator("#nameInput:visible")
-        password = self.page.locator('input[type="password"]:visible')
-        submit = self.page.locator("button#submitBtn:visible")
-        password_form = (
-            self.page.locator("body")
-            .filter(has=username)
-            .filter(has=password)
-            .filter(has=submit)
-        )
-        code = self.page.locator("input.opt_code_input:visible")
-        password_tab = self.page.get_by_role("tab", name="账号密码", exact=True)
-        totp_tab = (
-            self.page.locator("body")
-            .filter(has_not=username)
-            .filter(has_not=password)
-            .get_by_role("tab", name="动态口令", exact=True)
-        )
-
-        forms = {
-            _LoginStep.PASSWORD: password_form,
-            _LoginStep.TOTP: code,
-            _LoginStep.PASSWORD_TAB: password_tab,
-            _LoginStep.TOTP_TAB: totp_tab,
-        }
         helper = os.getenv("LIFE_USTC_PASSPORT_HELPER", "ustc-passport")
         try:
             process = await asyncio.create_subprocess_exec(
@@ -245,7 +221,42 @@ class USTCSession:
 
         callback_started = None
         try:
-            await reply({"totp": self.totp, "timeout_ms": self.timeout_ms})
+            await reply(
+                {
+                    "totp": self.totp,
+                    "timeout_ms": self.timeout_ms,
+                    "include_controls": True,
+                }
+            )
+            line = await stdout.readline()
+            if not line:
+                raise RuntimeError(
+                    "Client Core school sign-in helper returned no controls"
+                )
+            controls = json.loads(line)
+            username = self.page.locator(controls["username"] + ":visible")
+            password = self.page.locator(controls["password"] + ":visible")
+            submit = self.page.locator(controls["password_submit"] + ":visible")
+            code = self.page.locator(controls["otp_input"] + ":visible")
+            otp_submit = self.page.locator(controls["otp_submit"] + ":visible")
+            forms = {
+                _LoginStep.PASSWORD: (
+                    self.page.locator("body")
+                    .filter(has=username)
+                    .filter(has=password)
+                    .filter(has=submit)
+                ),
+                _LoginStep.TOTP: code,
+                _LoginStep.PASSWORD_TAB: self.page.get_by_role(
+                    "tab", name=controls["password_tab"], exact=True
+                ),
+                _LoginStep.TOTP_TAB: (
+                    self.page.locator("body")
+                    .filter(has_not=username)
+                    .filter(has_not=password)
+                    .get_by_role("tab", name=controls["otp_tab"], exact=True)
+                ),
+            }
             while line := await stdout.readline():
                 request = json.loads(line)
                 operation = request["operation"]
@@ -285,7 +296,7 @@ class USTCSession:
                         if expires is not None and verify_by > expires:
                             deadline.reschedule(verify_by)
                     else:
-                        await self._submit_totp(code, request["code"])
+                        await self._submit_totp(code, otp_submit, request["code"])
                         callback_started = monotonic()
                 elif step in (_LoginStep.PASSWORD_TAB, _LoginStep.TOTP_TAB):
                     await forms[step].click()
@@ -300,15 +311,13 @@ class USTCSession:
                 await process.wait()
             stdin.close()
 
-    async def _submit_totp(self, code: Locator, value: str) -> None:
+    async def _submit_totp(self, code: Locator, submit: Locator, value: str) -> None:
         started = monotonic()
         await code.fill(value)
         self.logger.info(
             "School authentication: OTP input filled in %.1fs", monotonic() - started
         )
-        await self.page.locator('button[type="submit"]:visible').click(
-            no_wait_after=True
-        )
+        await submit.click(no_wait_after=True)
         self.logger.info(
             "School authentication: OTP submit clicked in %.1fs", monotonic() - started
         )
