@@ -12,7 +12,6 @@ import httpx
 from sqlalchemy import select
 
 from src.curriculum import (
-    CATALOG_LESSON_URL_PREFIX,
     ENDED_SEMESTER_CACHE_MAX_AGE,
     expected_jw_chunks_key,
     finalize_curriculum,
@@ -425,7 +424,7 @@ class CurriculumPublicationTest(unittest.IsolatedAsyncioTestCase):
                 )
                 store.store_fetched_response(
                     CATALOG_LESSONS,
-                    f"{CATALOG_LESSON_URL_PREFIX}/{TERM}",
+                    f"https://catalog.ustc.edu.cn/api/teach/lesson/list-for-teach/{TERM}",
                     _lesson_response(),
                     context=context,
                     row_context=context,

@@ -13,6 +13,7 @@ from src.models.api.jw_ws_schedule_table_datum import LessonListItem
 from src.platforms.jw import (
     COURSES,
     LESSONS,
+    _get_jw_user_id,
     fetch_jw_courses_json,
     refresh_jw,
 )
@@ -51,6 +52,14 @@ async def _mock_schedule(_session, lesson_ids):
 
 
 class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_user_id_decision_uses_redirect_without_ticket_or_fragment(self):
+        session = AsyncMock()
+        destination = "https://jw.ustc.edu.cn/for-std/course-select/123"
+        session.get.return_value.url = f"{destination}?ticket=fixture#section"
+        with patch("src.platforms.jw.decide", AsyncMock(return_value="123")) as decide:
+            self.assertEqual(await _get_jw_user_id(session), "123")
+        decide.assert_awaited_once_with("jw.user_id", {"url": destination})
+
     async def test_jw_roster_supplies_both_profiles_and_schedule_chunks(self):
         paths = []
         requested_pages = []

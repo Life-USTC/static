@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from typing import Any
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urljoin
 
 import httpx
 import yaml
@@ -53,6 +53,7 @@ from src.models.blackboard import (
     BlackboardResource,
 )
 from src.platforms.passport import USTCSession
+from src.school_core import resource_url, source_url
 from src.sqlite_store import SNAPSHOT_FILENAME, SQLiteModelStore
 from src.utils.blackboard_html import (
     classify_page,
@@ -83,10 +84,6 @@ USER_AGENT = (
     "Life-USTC-static/0.1 (+https://github.com/Life-USTC/static; "
     "guest-session course material crawler)"
 )
-
-LAUNCHER_PATH = "/webapps/blackboard/execute/launcher"
-LOGIN_PATH = "/webapps/login"
-CONTENT_PATH = "/webapps/blackboard/content/listContent.jsp"
 
 _HTML_INSPECT_BYTES = 256 * 1024
 
@@ -162,20 +159,15 @@ def guest_login_url(base_url: str, course_id: str) -> str:
     the site's own anonymous entry point.
     """
 
-    new_loc = f"{LAUNCHER_PATH}?type=Course&id={course_id}"
-    query = urlencode({"action": "guest_login", "new_loc": new_loc})
-    return f"{base_url.rstrip('/')}{LOGIN_PATH}?{query}"
+    return source_url(
+        "blackboard.guest", {"base_url": base_url, "course_id": course_id}
+    )
 
 
 def launcher_url(base_url: str, course_id: str) -> str:
-    return f"{base_url.rstrip('/')}{LAUNCHER_PATH}?type=Course&id={course_id}"
-
-
-def list_content_url(base_url: str, *, course_id: str, content_id: str) -> str:
-    query = urlencode(
-        {"content_id": content_id, "course_id": course_id, "mode": "reset"}
+    return source_url(
+        "blackboard.launcher", {"base_url": base_url, "course_id": course_id}
     )
-    return f"{base_url.rstrip('/')}{CONTENT_PATH}?{query}"
 
 
 def load_blackboard_config(path: Path | None = None) -> BlackboardConfig:
@@ -285,7 +277,11 @@ class GuestSession:
     async def start_course_session(self, course_id: str) -> FetchedPage:
         """Establish the anonymous guest session for one course."""
 
-        return await self.fetch_page(guest_login_url(self.config.base_url, course_id))
+        url = await resource_url(
+            "blackboard.guest",
+            {"base_url": self.config.base_url, "course_id": course_id},
+        )
+        return await self.fetch_page(url)
 
     async def fetch_page(self, url: str) -> FetchedPage:
         async def request():
@@ -441,7 +437,9 @@ async def crawl_course(
     previous_resources = previous_resources or {}
     result = CrawlResult()
 
-    launcher = launcher_url(config.base_url, course.id)
+    launcher = await resource_url(
+        "blackboard.launcher", {"base_url": config.base_url, "course_id": course.id}
+    )
     entry = await session.start_course_session(course.id)
     if entry.status == 200 and entry.final_url == launcher:
         entry = replace(entry, requested_url=launcher)
@@ -509,8 +507,13 @@ async def crawl_course(
             continue
         visited.add(content_id)
 
-        url = list_content_url(
-            config.base_url, course_id=course.id, content_id=content_id
+        url = await resource_url(
+            "blackboard.content",
+            {
+                "base_url": config.base_url,
+                "course_id": course.id,
+                "content_id": content_id,
+            },
         )
         page = await session.fetch_page(url)
         items = parse_content_items(page.text, course_id=course.id) if page.text else []
@@ -709,10 +712,11 @@ def _store_results(
         "auth_required_resources": 0,
     }
     for course_id, result in results.items():
+        launcher = launcher_url(base_url, course_id)
         pages_fetch_id = store.record_fetch(
             source=PAGES_SOURCE,
             method="GET",
-            url=launcher_url(base_url, course_id),
+            url=launcher,
             context={"course_id": course_id, "access_mode": ACCESS_MODE_GUEST},
         )
         for page in result.pages:
@@ -725,7 +729,7 @@ def _store_results(
         contents_fetch_id = store.record_fetch(
             source=CONTENTS_SOURCE,
             method="GET",
-            url=launcher_url(base_url, course_id),
+            url=launcher,
             context={"course_id": course_id, "access_mode": ACCESS_MODE_GUEST},
         )
         for content in result.contents:
@@ -737,7 +741,7 @@ def _store_results(
         resources_fetch_id = store.record_fetch(
             source=RESOURCES_SOURCE,
             method="GET",
-            url=launcher_url(base_url, course_id),
+            url=launcher,
             context={"course_id": course_id, "access_mode": ACCESS_MODE_GUEST},
         )
         for resource in result.resources:
@@ -768,7 +772,9 @@ async def collect_blackboard(
         session = await resources.enter_async_context(
             GuestSession(config, client=client, download_dir=download_dir)
         )
-        entry = await session.fetch_page(config.base_url)
+        entry = await session.fetch_page(
+            await resource_url("blackboard.entry", {"base_url": config.base_url})
+        )
         needs_gateway = "/nginx_auth" in entry.final_url
         if needs_gateway:
             # Authenticate the university network gate and retain guest access

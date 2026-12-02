@@ -21,13 +21,10 @@ from src.models.api.catalog_api_teach_lesson_list_for_teach import (
     TeachLessonListResponse,
 )
 from src.models.api.catalog_api_teach_semester_list import TeachSemesterListResponse
+from src.school_core import request_json, resource_url, source_url
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import CATALOG_LESSON_INFOS, CATALOG_LESSONS
 
-API = "https://catalog.ustc.edu.cn/api/teach"
-SEMESTER_LIST_URL = f"{API}/semester/list"
-LESSON_LIST_URL = f"{API}/lesson/list-for-teach"
-LESSON_INFOS_URL = f"{API}/lesson/infos"
 CATALOG_PUBLIC_SEMESTERS = "catalog_teach_public_semester_list"
 CATALOG_PUBLIC_LESSONS = "catalog_teach_public_lesson_list_for_teach"
 
@@ -44,13 +41,9 @@ HISTORIC_NOT_FOUND = {404, 410}
 TIME_ZONE = ZoneInfo("Asia/Shanghai")
 LOGGER = logging.getLogger(__name__)
 SOURCES = {
-    CATALOG_PUBLIC_SEMESTERS: (TeachSemesterListResponse, "GET", SEMESTER_LIST_URL),
-    CATALOG_PUBLIC_LESSONS: (
-        TeachLessonListResponse,
-        "GET",
-        LESSON_LIST_URL + "/{term}",
-    ),
-    CATALOG_LESSON_INFOS: (TeachLessonInfosResponse, "POST", LESSON_INFOS_URL),
+    CATALOG_PUBLIC_SEMESTERS: (TeachSemesterListResponse, "GET"),
+    CATALOG_PUBLIC_LESSONS: (TeachLessonListResponse, "GET"),
+    CATALOG_LESSON_INFOS: (TeachLessonInfosResponse, "POST"),
 }
 PROFILE_INDEXES = {
     "catalog_lesson_infos_semester_code": (True, ("semester_id", "code")),
@@ -113,6 +106,7 @@ def _stored_indexes(store: SQLiteModelStore, source: str):
     if source != CATALOG_LESSONS:
         return indexes, set()
 
+    lesson_source = source_url("catalog.lessonSourcePrefix")
     fetches = store.table("upstream_fetches")
     origins = (
         select(
@@ -132,7 +126,7 @@ def _stored_indexes(store: SQLiteModelStore, source: str):
         .join(origins, origins.c.id == lessons.c.fetch_id)
         .where(
             origins.c.context == literal("semester_id=") + lessons.c.semester_id,
-            origins.c.url == literal(f"{LESSON_LIST_URL}/") + lessons.c.semester_id,
+            origins.c.url == literal(f"{lesson_source}/") + lessons.c.semester_id,
             origins.c.method == "GET",
             origins.c.ok == 1,
         )
@@ -152,8 +146,8 @@ def _stored_indexes(store: SQLiteModelStore, source: str):
     return indexes, verified
 
 
-def _replace(store, source, response, term=None):
-    model, method, url = SOURCES[source]
+def _replace(store, source, response, url, term=None):
+    model, method = SOURCES[source]
     context = {"semester_id": str(term)} if term is not None else None
     context_key = f"semester_id={term}" if context else None
     fetches = store.table("upstream_fetches")
@@ -170,7 +164,6 @@ def _replace(store, source, response, term=None):
         return  # Keep the last successful public roster when history is unavailable.
     store.register_response_model(table_name=source, response_model=model)
     store.delete_fetches([id_ for id_, _ in rows])
-    url = url.format(term=term)
     if response is None:
         store.record_fetch(
             source=source,
@@ -186,15 +179,15 @@ def _replace(store, source, response, term=None):
         )
 
 
-async def _get(session, url):
+async def _get(session, operation, args=None):
     await asyncio.sleep(REQUEST_INTERVAL_SECONDS)
-    return await session.get_json(url, **OPTIONS)
+    return await request_json(session, operation, args, **OPTIONS)
 
 
 async def _profile_batch(session, term, codes, lessons):
     await asyncio.sleep(REQUEST_INTERVAL_SECONDS)
-    payload = await session.post_json(
-        LESSON_INFOS_URL, data={"codes": codes, "semester": term}, **OPTIONS
+    payload = await request_json(
+        session, "catalog.lessonProfiles", {"codes": codes, "semester": term}, **OPTIONS
     )
     result = {}
     for row in TeachLessonInfosResponse.model_validate(payload).root:
@@ -273,11 +266,11 @@ async def _profiles(session, term, lessons, *, allow_absence=False, complete=Fal
 
 
 async def _public_index(session, term, cached, ended):
-    url = f"{LESSON_LIST_URL}/{term}"
-
     async def read(allow_absence):
         try:
-            response = TeachLessonListResponse.model_validate(await _get(session, url))
+            response = TeachLessonListResponse.model_validate(
+                await _get(session, "catalog.lessons", {"semester": str(term)})
+            )
         except httpx.HTTPStatusError as error:
             if allow_absence and error.response.status_code in HISTORIC_NOT_FOUND:
                 return None
@@ -430,11 +423,21 @@ async def _refresh_term(
             refreshed_at=now.isoformat(),
         )
 
+    public_url = (
+        await resource_url("catalog.lessons", {"semester": str(term.id)})
+        if not archive_confirmed
+        else None
+    )
+    profile_url = (
+        await resource_url("catalog.lessonProfiles", {"codes": [], "semester": term.id})
+        if not reused
+        else None
+    )
     with store.transaction():
-        if not archive_confirmed:
-            _replace(store, CATALOG_PUBLIC_LESSONS, public, term.id)
-        if not reused:
-            _replace(store, CATALOG_LESSON_INFOS, profiles, term.id)
+        if public_url is not None:
+            _replace(store, CATALOG_PUBLIC_LESSONS, public, public_url, term.id)
+        if profile_url is not None:
+            _replace(store, CATALOG_LESSON_INFOS, profiles, profile_url, term.id)
             if profiles is not None:
                 table = store.table(CATALOG_LESSON_INFOS)
                 for name, (unique, fields) in PROFILE_INDEXES.items():
@@ -459,7 +462,7 @@ async def refresh_catalog_semester_details(
     response = semester_response
     if response is None:
         response = TeachSemesterListResponse.model_validate(
-            await _get(session, SEMESTER_LIST_URL)
+            await _get(session, "catalog.semesters")
         )
     terms, seen = {}, set()
     for term in response.root or ():
@@ -472,8 +475,9 @@ async def refresh_catalog_semester_details(
             terms[term.id] = term
     if not response.root:
         raise ValueError("Public semester index was empty")
+    url = await resource_url("catalog.semesters")
     with store.transaction():
-        _replace(store, CATALOG_PUBLIC_SEMESTERS, response)
+        _replace(store, CATALOG_PUBLIC_SEMESTERS, response, url)
     curriculum, verified = _stored_indexes(store, CATALOG_LESSONS)
     public, _ = _stored_indexes(store, CATALOG_PUBLIC_LESSONS)
     cached = {**curriculum, **public}

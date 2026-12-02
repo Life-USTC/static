@@ -5,12 +5,12 @@ from src.models.api.catalog_api_teach_semester_list import (
     TeachSemesterListResponse,
 )
 from src.models.semester import Semester
+from src.school_core import request_json
 from src.utils.tools import raw_date_to_unix_timestamp
 
 
 async def fetch_semesters_json(session: RequestSession) -> list[dict]:
-    url = "https://catalog.ustc.edu.cn/api/teach/semester/list"
-    return await session.get_json(url=url)
+    return await request_json(session, "catalog.semesters")
 
 
 def parse_semesters(payload: list[dict]) -> list[Semester]:
@@ -34,20 +34,25 @@ def parse_semesters(payload: list[dict]) -> list[Semester]:
 
 
 async def fetch_departments_json(session: RequestSession) -> list[dict]:
-    url = "https://catalog.ustc.edu.cn/api/teach/department/college-tree"
-    return await session.get_json(url=url)
+    return await request_json(session, "catalog.departments")
 
 
 async def fetch_courses_json(session: RequestSession, semester_id: str) -> list[dict]:
-    url = "https://catalog.ustc.edu.cn/api/teach/lesson/list-for-teach/" + semester_id
-    return await session.get_json(url=url, timeout=60_000, transient_retries=0)
+    return await request_json(
+        session,
+        "catalog.lessons",
+        {"semester": semester_id},
+        timeout=60_000,
+        transient_retries=0,
+    )
 
 
 async def fetch_exams_json(
     session: RequestSession, semester_id: str, **request_kwargs
 ) -> list[dict]:
-    url = f"https://catalog.ustc.edu.cn/api/teach/exam/list/{semester_id}"
-    return await session.get_json(url=url, **request_kwargs)
+    return await request_json(
+        session, "catalog.exams", {"semester": semester_id}, **request_kwargs
+    )
 
 
 def catalog_json(value: object, *, sort_keys=False) -> str:

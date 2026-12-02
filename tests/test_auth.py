@@ -13,14 +13,18 @@ from patchright.async_api import Error as BrowserError
 
 from src.http import RequestSession
 from src.platforms.passport import (
-    CATALOG_SSO_URL,
-    JW_COURSE_SELECT_URL,
-    JW_SSO_URL,
     USTCSession,
     _create_request_http_client,
     _install_chromium,
     _LoginStep,
 )
+
+CATALOG_SSO_URL = (
+    "https://passport.ustc.edu.cn/login?"
+    "service=https://catalog.ustc.edu.cn/ustc_cas_login?next=https://catalog.ustc.edu.cn/"
+)
+JW_COURSE_SELECT_URL = "https://jw.ustc.edu.cn/for-std/course-select"
+JW_SSO_URL = "https://jw.ustc.edu.cn/ucas-sso/login"
 
 
 class RequestSessionTest(unittest.IsolatedAsyncioTestCase):

@@ -204,6 +204,11 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
         originals = {platform: path.read_bytes() for platform, path in inputs.items()}
         self.assertFalse((parts / "static-young" / SNAPSHOT_FILENAME).exists())
         self.assertFalse((parts / "static-blackboard" / SNAPSHOT_FILENAME).exists())
+        with closing(sqlite3.connect(inputs["catalog"])) as db:
+            first_catalog_fetch = db.execute(
+                "SELECT source, url FROM upstream_fetches WHERE id=1"
+            ).fetchone()
+            self.assertIsNotNone(first_catalog_fetch)
         with closing(sqlite3.connect(inputs["jw"])) as db:
             self.assertEqual(
                 db.execute("SELECT source FROM upstream_fetches WHERE id=1").fetchone(),
@@ -228,8 +233,10 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
                 precision[1:], (JW_PRECISION_SOURCE, PRECISE_VALUE, "integer", "new")
             )
             self.assertEqual(
-                db.execute("SELECT source FROM upstream_fetches WHERE id=1").fetchone(),
-                (CATALOG_SEMESTERS,),
+                db.execute(
+                    "SELECT source, url FROM upstream_fetches WHERE id=1"
+                ).fetchone(),
+                first_catalog_fetch,
             )
             self.assertEqual(
                 db.execute(

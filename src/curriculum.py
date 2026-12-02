@@ -11,6 +11,7 @@ import httpx
 from sqlalchemy import delete, or_, select
 
 from src.guesses import SQLiteGuessStore
+from src.school_core import source_url
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import (
     CATALOG_EXAMS,
@@ -20,10 +21,6 @@ from src.upstream_contracts import (
 )
 
 LOGGER = logging.getLogger(__name__)
-CATALOG_LESSON_URL_PREFIX = (
-    "https://catalog.ustc.edu.cn/api/teach/lesson/list-for-teach"
-)
-JW_SCHEDULE_TABLE_URL = "https://jw.ustc.edu.cn/ws/schedule-table/datum"
 JW_SCHEDULE_CHUNK_SIZE = 100
 ENDED_SEMESTER_CACHE_MAX_AGE = timedelta(days=30)
 UPSTREAM_UNAVAILABLE = (
@@ -248,9 +245,9 @@ def finalize_curriculum(
         store.record_fetch(
             source=source,
             method="GET" if is_catalog else "POST",
-            url=f"{CATALOG_LESSON_URL_PREFIX}/{term}"
+            url=source_url("catalog.lessons", {"semester": term})
             if is_catalog
-            else JW_SCHEDULE_TABLE_URL,
+            else source_url("jw.schedule"),
             context={"semester_id": term},
             ok=False,
             error=error,

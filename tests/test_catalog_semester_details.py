@@ -11,15 +11,13 @@ from src.models.api.catalog_api_teach_lesson_list_for_teach import (
     TeachLessonListItem,
     TeachLessonListResponse,
 )
-from src.platforms.catalog.sections import (
-    SEMESTER_LIST_URL,
-    refresh_catalog_semester_details,
-)
+from src.platforms.catalog.sections import refresh_catalog_semester_details
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import CATALOG_LESSON_INFOS as PROFILES
 from src.upstream_contracts import CATALOG_LESSONS as CURRICULUM
 
 NOW = datetime(2026, 11, 20, 12, tzinfo=UTC)
+SEMESTER_LIST_URL = "https://catalog.ustc.edu.cn/api/teach/semester/list"
 ACTIVE, OLD = 461, 221
 KEY = f"catalog_semester_details_{OLD}"
 CONTEXT = {"semester_id": str(OLD)}

@@ -8,14 +8,12 @@ from typing import Any
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
-from bs4 import BeautifulSoup
 from sqlalchemy import Column, ForeignKey, Integer, Text, func, literal, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from src.batch import fetch_in_batches, refresh_due
 from src.curriculum import (
     JW_SCHEDULE_CHUNK_SIZE,
-    JW_SCHEDULE_TABLE_URL,
     UPSTREAM_UNAVAILABLE,
     SemesterFetch,
     complete_jw_chunks,
@@ -30,6 +28,7 @@ from src.http import RequestSession
 from src.models.api.jw_for_std_lesson_search_semester import FieldPage, RoomType
 from src.models.api.jw_ws_schedule_table_datum import JwWsScheduleTableDatumResponse
 from src.observed_contracts import ObservedContractCollector
+from src.school_core import decide, request, request_json, resource_url
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import JW_SCHEDULES
 
@@ -40,53 +39,48 @@ async def _get_jw_user_id(session: RequestSession) -> str:
     if user_id := _jw_user_id_cache.get(session):
         return user_id
 
-    response = await session.get("https://jw.ustc.edu.cn/for-std/course-select")
-    user_id = urlsplit(response.url).path.rstrip("/").rsplit("/", 1)[-1]
-    if not user_id.isnumeric():
-        raise ValueError("JW session is not authenticated")
+    response = await request(session, "jw.course_select")
+    landing = urlsplit(response.url)._replace(query="", fragment="").geturl()
+    user_id = await decide("jw.user_id", {"url": landing})
     _jw_user_id_cache[session] = user_id
     return user_id
 
 
 async def fetch_jw_courses_json(session: RequestSession, semester_id: str) -> dict:
     user_id = await _get_jw_user_id(session=session)
-    url = f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{semester_id}/search/{user_id}"
-    headers = {
-        "accept": "application/json",
-        "x-requested-with": "XMLHttpRequest",
-        "referer": f"https://jw.ustc.edu.cn/for-std/lesson-search/index/{user_id}",
-    }
 
     async def fetch(page: int):
-        result = await session.get_json(
-            f"{url}?queryPage__={page}%2C200", headers=headers, timeout=60_000
+        result = await request_json(
+            session,
+            "jw.lesson_page",
+            {"semester_id": semester_id, "user_id": user_id, "page": page},
+            timeout=60_000,
         )
-        info = FieldPage.model_validate(result.get("_page_"))
         rows = result.get("data")
-        if (
-            not isinstance(rows, list)
-            or info.currentPage != page
-            or info.rowsInPage != len(rows)
-            or info.rowsPerPage != 200
-            or info.totalRows is None
-            or info.totalRows < 0
-            or info.totalPages != (info.totalRows + 199) // 200
-        ):
-            raise ValueError("Invalid JW lesson-search pagination")
+        await decide(
+            "jw.validate_lesson_page",
+            {
+                "page": page,
+                "rows": len(rows) if isinstance(rows, list) else -1,
+                "info": result.get("_page_"),
+            },
+        )
         return result
 
     first = await fetch(1)
     pages = await fetch_in_batches(
         fetch, range(2, first["_page_"]["totalPages"] + 1), 2, 0.2
     )
-    rows = [row for page in [first, *pages] for row in page["data"]]
+    pages = [first, *pages]
+    rows = [row for page in pages for row in page["data"]]
     total = first["_page_"]["totalRows"]
-    if (
-        any(page["_page_"]["totalRows"] != total for page in pages)
-        or len(rows) != total
-        or len({row["id"] for row in rows}) != total
-    ):
-        raise ValueError("JW lesson-search changed during pagination")
+    await decide(
+        "jw.validate_lesson_pages",
+        {
+            "totals": [page["_page_"]["totalRows"] for page in pages],
+            "lesson_ids": [row["id"] for row in rows],
+        },
+    )
     # Preserve the complete-result contract used by the dictionary collector.
     return {
         "data": rows,
@@ -102,29 +96,18 @@ async def fetch_jw_courses_json(session: RequestSession, semester_id: str) -> di
 
 async def fetch_jw_semesters(session: RequestSession) -> list[tuple[str, str]]:
     user_id = await _get_jw_user_id(session)
-    response = await session.get(
-        f"https://jw.ustc.edu.cn/for-std/lesson-search/index/{user_id}"
-    )
-    options = BeautifulSoup(await response.text(), "html.parser").select(
-        "select#semester option"
-    )
-    terms = [
-        (str(option.get("value", "")), option.get_text(strip=True))
-        for option in options
-    ]
-    if not terms or any(not id_.isdecimal() or not name for id_, name in terms):
-        raise ValueError("JW returned no valid semester list")
-    if len({id_ for id_, _ in terms}) != len(terms):
-        raise ValueError("JW returned duplicate semester IDs")
-    return terms
+    response = await request(session, "jw.lesson_index", {"user_id": user_id})
+    terms = await decide("jw.semesters", {"html": await response.text()})
+    return [(id_, name) for id_, name in terms]
 
 
 async def fetch_jw_schedule_table_json(
     session: RequestSession, lesson_ids: tuple[int, ...]
 ) -> dict:
-    return await session.post_json(
-        url=JW_SCHEDULE_TABLE_URL,
-        data={"lessonIds": [str(lesson_id) for lesson_id in lesson_ids]},
+    return await request_json(
+        session,
+        "jw.schedule",
+        {"lesson_ids": lesson_ids},
         timeout=30_000,
         transient_retries=2,
     )
@@ -152,24 +135,24 @@ async def _fetch_schedule_chunks(
             coverage_context=f"semester={semester_id}",
         )
         response = JwWsScheduleTableDatumResponse.model_validate(payload)
-        requested_ids = set(chunk)
         result = response.result
-        if result is None or result.lessonList is None:
-            raise ValueError(f"JW response has no lesson list for {semester_id}")
-        returned_ids = [lesson.id for lesson in result.lessonList]
-        if (
-            len(returned_ids) != len(requested_ids)
-            or set(returned_ids) != requested_ids
-        ):
-            raise ValueError(
-                f"JW returned unexpected lesson IDs for {semester_id} "
-                f"chunk {chunk_index}"
-            )
-        for rows in (result.scheduleList, result.scheduleGroupList):
-            if rows is None or any(row.lessonId not in requested_ids for row in rows):
-                raise ValueError(
-                    f"JW schedule/group list is incomplete for {semester_id}"
-                )
+        await decide(
+            "jw.validate_schedule",
+            {
+                "semester_id": semester_id,
+                "chunk": chunk_index,
+                "requested": chunk,
+                "lessons": [lesson.id for lesson in result.lessonList]
+                if result is not None and result.lessonList is not None
+                else None,
+                "schedules": [row.lessonId for row in result.scheduleList]
+                if result is not None and result.scheduleList is not None
+                else None,
+                "groups": [row.lessonId for row in result.scheduleGroupList]
+                if result is not None and result.scheduleGroupList is not None
+                else None,
+            },
+        )
         return response
 
     return await fetch_in_batches(
@@ -186,6 +169,7 @@ def _store_schedule(
     previous: Iterable[SemesterFetch],
     chunks: list[JwWsScheduleTableDatumResponse],
     now: datetime,
+    source_url: str,
 ) -> None:
     store.delete_fetches([item.id for item in previous])
     store.put_metadata(
@@ -198,7 +182,7 @@ def _store_schedule(
         context = {"semester_id": semester_id, "chunk_index": chunk_index}
         store.store_fetched_response(
             JW_SCHEDULES,
-            JW_SCHEDULE_TABLE_URL,
+            source_url,
             response,
             method="POST",
             context=context,
@@ -272,13 +256,15 @@ def _missing_room_type_semesters(store: SQLiteModelStore) -> dict[int, set[str]]
 
 
 def _store_room_types(
-    store: SQLiteModelStore, semester_id: str, room_types: list[RoomType]
+    store: SQLiteModelStore,
+    semester_id: str,
+    room_types: list[RoomType],
+    source_url: str,
 ) -> None:
-    url = f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{semester_id}"
     fetch_id = store.record_fetch(
         source=ROOM_TYPE_SOURCE,
         method="GET",
-        url=url,
+        url=source_url,
         context={"semester_id": semester_id},
     )
     if not room_types:
@@ -339,7 +325,10 @@ async def ensure_room_types(
                 and known[key] != (item.code, item.nameZh, item.nameEn)
             ]
             if changed:
-                _store_room_types(store, semester_id, changed)
+                url = await resource_url(
+                    "jw.lesson_source", {"semester_id": semester_id}
+                )
+                _store_room_types(store, semester_id, changed, url)
 
     attempted: set[str] = set()
     while missing := _missing_room_type_semesters(store):
@@ -356,7 +345,7 @@ async def ensure_room_types(
         )
         attempted.add(semester_id)
         # The authenticated account path is deliberately not copied into public data.
-        url = f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{semester_id}"
+        url = await resource_url("jw.lesson_source", {"semester_id": semester_id})
         context = {"semester_id": semester_id}
         try:
             room_types = roster_room_types.get(semester_id)
@@ -378,7 +367,7 @@ async def ensure_room_types(
         store.delete_source_fetches(
             ROOM_TYPE_SOURCE, context=f"semester_id={semester_id}"
         )
-        _store_room_types(store, semester_id, room_types)
+        _store_room_types(store, semester_id, room_types, url)
     store.put_metadata({"jw_room_types_status": "complete"})
 
 
@@ -653,13 +642,14 @@ def _store_profiles(
     result: _SemesterResult,
     now: datetime,
     replace_from: list[str],
+    source_url: str,
 ) -> None:
     term = result.request.id
     store.delete_source_fetches(LESSONS, context=f"semester_id={term}")
     fetch_id = store.record_fetch(
         source=LESSONS,
         method="GET",
-        url=f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{term}",
+        url=source_url,
         context={"semester_id": term},
     )
     _write_profiles(
@@ -699,6 +689,7 @@ async def refresh_jw(
     )
     now = datetime.now(UTC)
     terms = (await fetch_jw_semesters(session))[::-1]
+    schedule_url = await resource_url("jw.schedule")
     term_ids = [term for term, _ in terms]
     oldest_positions = {term: index for index, term in enumerate(term_ids, 1)}
     previous = semester_fetches(store, JW_SCHEDULES)
@@ -749,7 +740,10 @@ async def refresh_jw(
                     result.roster_error,
                 )
             if result.courses is not None:
-                _store_profiles(store, result, now, term_ids[: oldest_positions[term]])
+                url = await resource_url("jw.lesson_source", {"semester_id": term})
+                _store_profiles(
+                    store, result, now, term_ids[: oldest_positions[term]], url
+                )
             if result.room_types is not None:
                 room_types[term] = result.room_types
 
@@ -762,7 +756,7 @@ async def refresh_jw(
                     store.record_fetch(
                         source=JW_SCHEDULES,
                         method="POST",
-                        url=JW_SCHEDULE_TABLE_URL,
+                        url=schedule_url,
                         context={"semester_id": term},
                         ok=False,
                         error=problem,
@@ -771,7 +765,7 @@ async def refresh_jw(
                     "JW schedule unavailable for semester %s: %s", term, problem
                 )
             if result.chunks is not None:
-                _store_schedule(store, term, receipts, result.chunks, now)
+                _store_schedule(store, term, receipts, result.chunks, now, schedule_url)
                 schedule_refreshed.add(term)
 
     await ensure_room_types(session=session, store=store, roster_room_types=room_types)

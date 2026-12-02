@@ -5,7 +5,6 @@ import json
 import logging
 from datetime import UTC, datetime
 from itertools import batched
-from urllib.parse import urlencode
 
 from sqlalchemy import delete, func, select
 
@@ -13,12 +12,10 @@ from src.batch import fetch_in_batches, refresh_due
 from src.http import RequestSession
 from src.models.api.catalog_api_teach_course_infos import TeachCourseInfosResponse
 from src.models.api.catalog_api_teach_course_search import TeachCourseSearchResponse
+from src.school_core import request_json, resource_url
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import CATALOG_COURSE_INFOS, CATALOG_COURSE_SEARCH
 
-COURSE_SEARCH_ENDPOINT = "https://catalog.ustc.edu.cn/api/teach/course/search"
-COURSE_SEARCH_URL = f"{COURSE_SEARCH_ENDPOINT}?keyword="
-COURSE_INFOS_URL = "https://catalog.ustc.edu.cn/api/teach/course/infos"
 DETAIL_BATCH_SIZE = 100
 DETAIL_CONCURRENCY = 2
 DETAIL_REQUEST_INTERVAL_SECONDS = 0.15
@@ -27,8 +24,10 @@ OPTIONS = {"timeout": 60_000, "transient_retries": 1}
 LOGGER = logging.getLogger(__name__)
 
 
-async def _search(session, url=COURSE_SEARCH_URL):
-    payload = await session.get_json(url, **OPTIONS)
+async def _search(session, keyword=""):
+    payload = await request_json(
+        session, "catalog.searchCourses", {"keyword": keyword}, **OPTIONS
+    )
     index = {}
     for row in TeachCourseSearchResponse.model_validate(payload).root:
         code = row.number
@@ -46,8 +45,7 @@ async def _confirm_shrink(session, previous, index):
     for offset in range(checks):
         code = removed[offset * (len(removed) - 1) // max(1, checks - 1)]
         await asyncio.sleep(DETAIL_REQUEST_INTERVAL_SECONDS)
-        query = urlencode({"keyword": code})
-        if code in await _search(session, f"{COURSE_SEARCH_ENDPOINT}?{query}"):
+        if code in await _search(session, code):
             raise ValueError(f"Keyword search still returns missing {code!r}")
     await asyncio.sleep(DETAIL_REQUEST_INTERVAL_SECONDS)
     if await _search(session) != index:
@@ -59,8 +57,12 @@ async def _details(session, requested, index):
 
     async def fetch(codes):
         await asyncio.sleep(DETAIL_REQUEST_INTERVAL_SECONDS)
-        payload = await session.post_json(
-            COURSE_INFOS_URL, data={"codes": list(codes)}, **OPTIONS
+        url, payload = await request_json(
+            session,
+            "catalog.courseProfiles",
+            {"codes": list(codes)},
+            include_url=True,
+            **OPTIONS,
         )
         checked = {}
         for row in TeachCourseInfosResponse.model_validate(payload).root:
@@ -71,7 +73,7 @@ async def _details(session, requested, index):
                 )
             checked[row.code] = row
         receipts.append(
-            (len(codes), [checked[code] for code in codes if code in checked])
+            (url, len(codes), [checked[code] for code in codes if code in checked])
         )
         return [code for code in codes if code not in checked]
 
@@ -178,26 +180,29 @@ async def refresh_course_catalog(
     discards = [id_ for code, (id_, _) in saved.items() if code not in retained]
     absent = {code: date for code, date in absent.items() if code in retained}
     absent.update(dict.fromkeys(sorted(missing), now.isoformat()))
-    count = len(saved) - len(discards) + sum(len(rows) for _, rows in receipts)
+    count = len(saved) - len(discards) + sum(len(rows) for _, _, rows in receipts)
     if count + len(absent) != len(index):
         raise RuntimeError("Public course catalogue reconciliation failed")
 
+    search_url = (
+        await resource_url("catalog.searchCourses") if encoded != previous else None
+    )
     with store.transaction():
         store.register_response_model(
             table_name=profiles, response_model=TeachCourseInfosResponse
         )
-        if encoded != previous:
+        if search_url is not None:
             store.delete_source_fetches(searches)
             store.store_fetched_response(
                 searches,
-                COURSE_SEARCH_URL,
+                search_url,
                 TeachCourseSearchResponse(list(index.values())),
             )
         _delete_profiles(store, tables, discards)
-        for size, rows in receipts:
+        for url, size, rows in receipts:
             store.store_fetched_response(
                 profiles,
-                COURSE_INFOS_URL,
+                url,
                 TeachCourseInfosResponse(rows),
                 method="POST",
                 context={"requested": size, "returned": len(rows)},

@@ -26,21 +26,9 @@ from tenacity import (
 )
 
 from src.http import RequestSession, _add_browser_cookies_to_jar
+from src.school_core import decide, resource_url
 
-CATALOG_SSO_URL = (
-    "https://passport.ustc.edu.cn/login?"
-    "service=https://catalog.ustc.edu.cn/ustc_cas_login?next=https://catalog.ustc.edu.cn/"
-)
-JW_SSO_URL = "https://jw.ustc.edu.cn/ucas-sso/login"
-JW_COURSE_SELECT_URL = "https://jw.ustc.edu.cn/for-std/course-select"
-JW_USER_URL = re.compile(
-    r"^https://jw\.ustc\.edu\.cn/for-std/course-select/(?:[^/?#]+/)*\d+(?:[/?#]|$)"
-)
 _SERVICE_HTTP_TIMEOUT_SECONDS = 10
-_PASSPORT_HOSTS = {"id.ustc.edu.cn", "passport.ustc.edu.cn"}
-_CATALOG_HOST = "catalog.ustc.edu.cn"
-_CATALOG_AUTH_COOKIE = "ustc_cas_auth"
-_JW_HOST = "jw.ustc.edu.cn"
 
 
 class _LoginStep(StrEnum):
@@ -76,28 +64,28 @@ def _create_request_http_client(
 async def _service_redirects(
     client: httpx.AsyncClient, url: str, service_host: str
 ) -> list[httpx.Response]:
-    allowed_hosts = _PASSPORT_HOSTS | {service_host}
     responses = [await client.get(url, follow_redirects=False)]
     for _ in range(client.max_redirects):
         request = responses[-1].next_request
         if request is None:
             break
-        target = request.url
-        if (
-            target.scheme != "https"
-            or target.host not in allowed_hosts
-            or target.port is not None
-            or target.userinfo
+        if not await decide(
+            "passport.redirect",
+            {"service": service_host, "target": _callback_url(request.url)},
         ):
             break
         responses.append(await client.send(request, follow_redirects=False))
     return responses
 
 
-def _is_catalog_auth_cookie(cookie: Cookie) -> bool:
+def _callback_url(url: httpx.URL) -> str:
+    return str(url.copy_with(query=None, fragment=None))
+
+
+def _is_catalog_auth_cookie(cookie: Cookie, controls: dict[str, str]) -> bool:
     return (
-        cookie.name == _CATALOG_AUTH_COOKIE
-        and cookie.domain.removeprefix(".") in {_CATALOG_HOST, "ustc.edu.cn"}
+        cookie.name == controls["catalog_cookie"]
+        and cookie.domain.removeprefix(".") in controls["catalog_domains"].split(",")
         and cookie.path == "/"
         and bool(cookie.value)
         and not cookie.is_expired()
@@ -105,24 +93,32 @@ def _is_catalog_auth_cookie(cookie: Cookie) -> bool:
 
 
 async def _catalog_service_http(client: httpx.AsyncClient) -> bool:
-    responses = await _service_redirects(client, CATALOG_SSO_URL, _CATALOG_HOST)
+    controls = await decide("passport.browser")
+    host = controls["catalog_host"]
+    responses = await _service_redirects(
+        client, await resource_url("catalog.sso"), host
+    )
     final = responses[-1]
     issued_session = any(
-        response.url.host == _CATALOG_HOST
-        and response.url.path == "/ustc_cas_login"
+        response.url.host == host
+        and response.url.path == controls["catalog_callback"]
         and response.is_redirect
-        and any(_is_catalog_auth_cookie(cookie) for cookie in response.cookies.jar)
+        and any(
+            _is_catalog_auth_cookie(cookie, controls) for cookie in response.cookies.jar
+        )
         for response in responses[:-1]
     )
     retained_session = any(
-        _is_catalog_auth_cookie(cookie) for cookie in client.cookies.jar
+        _is_catalog_auth_cookie(cookie, controls) for cookie in client.cookies.jar
     )
-    authenticated = (
-        final.status_code == 200
-        and final.url.host == _CATALOG_HOST
-        and final.url.path == "/"
-        and issued_session
-        and retained_session
+    authenticated = await decide(
+        "passport.catalog_callback",
+        {
+            "status": final.status_code,
+            "url": _callback_url(final.url),
+            "issued": issued_session,
+            "retained": retained_session,
+        },
     )
     if not authenticated:
         logging.getLogger(__name__).info(
@@ -130,7 +126,7 @@ async def _catalog_service_http(client: httpx.AsyncClient) -> bool:
             "(service=%s, issued=%s, retained=%s)",
             final.status_code,
             len(responses) - 1,
-            final.url.host == _CATALOG_HOST,
+            final.url.host == host,
             issued_session,
             retained_session,
         )
@@ -138,17 +134,21 @@ async def _catalog_service_http(client: httpx.AsyncClient) -> bool:
 
 
 async def _jw_service_http(client: httpx.AsyncClient) -> bool:
-    response = (await _service_redirects(client, JW_SSO_URL, _JW_HOST))[-1]
-    if (
-        response.status_code != 200
-        or response.url.host != _JW_HOST
-        or response.url.path.rstrip("/") in {"/login", "/ucas-sso/login"}
-    ):
-        return False
-    if JW_USER_URL.match(str(response.url)):
-        return True
-    response = (await _service_redirects(client, JW_COURSE_SELECT_URL, _JW_HOST))[-1]
-    return response.status_code == 200 and bool(JW_USER_URL.match(str(response.url)))
+    host = (await decide("passport.browser"))["jw_host"]
+
+    async def check(operation: str) -> str:
+        response = (
+            await _service_redirects(client, await resource_url(operation), host)
+        )[-1]
+        return await decide(
+            "passport.jw_callback",
+            {"status": response.status_code, "url": _callback_url(response.url)},
+        )
+
+    result = await check("jw.sso")
+    if result == "course_select":
+        result = await check("jw.course_select")
+    return result == "complete"
 
 
 async def _install_chromium() -> None:
@@ -427,13 +427,13 @@ class USTCSession:
         )
 
     async def _login(self):
+        entry = (await decide("passport.browser"))["entry"]
+
         async def attempt():
             async with self._authentication_time("Passport") as deadline:
                 await self.context.clear_cookies()
                 navigation_started = monotonic()
-                await self.page.goto(
-                    "https://id.ustc.edu.cn", wait_until="domcontentloaded"
-                )
+                await self.page.goto(entry, wait_until="domcontentloaded")
                 self.logger.info(
                     "Passport entry navigation completed in %.1fs",
                     monotonic() - navigation_started,
@@ -489,10 +489,11 @@ class USTCSession:
             )
         ):
             async with self._authentication_time("Catalog") as deadline:
-                await self.page.goto(CATALOG_SSO_URL, wait_until="domcontentloaded")
-                await self._finish_login(
-                    r"^https://catalog\.ustc\.edu\.cn/(?!ustc_cas_login)", deadline
+                controls = await decide("passport.browser")
+                await self.page.goto(
+                    await resource_url("catalog.sso"), wait_until="domcontentloaded"
                 )
+                await self._finish_login(controls["catalog_success"], deadline)
             if session is not None:
                 await session.sync_cookies_from_page()
         if self.jw_login and (
@@ -505,20 +506,23 @@ class USTCSession:
                 await session.sync_cookies_from_page()
 
     async def _login_jw(self, deadline: asyncio.Timeout) -> None:
-        await self.page.goto(JW_COURSE_SELECT_URL, wait_until="domcontentloaded")
-        if JW_USER_URL.match(self.page.url):
+        controls = await decide("passport.browser")
+        course_select = await resource_url("jw.course_select")
+        user_url = re.compile(controls["jw_user"])
+        await self.page.goto(course_select, wait_until="domcontentloaded")
+        if user_url.match(self.page.url):
             return
-        if "jw.ustc.edu.cn/login" in self.page.url:
-            await self.page.get_by_role("link", name="统一身份认证登录").click()
+        if controls["jw_login_path"] in self.page.url:
+            await self.page.get_by_role("link", name=controls["jw_login_label"]).click()
         else:
-            await self.page.goto(JW_SSO_URL, wait_until="domcontentloaded")
-        await self._finish_login(
-            r"^https://jw\.ustc\.edu\.cn/(?!login(?:[/?#]|$)|ucas-sso/login)", deadline
-        )
-        if JW_USER_URL.match(self.page.url):
+            await self.page.goto(
+                await resource_url("jw.sso"), wait_until="domcontentloaded"
+            )
+        await self._finish_login(controls["jw_success"], deadline)
+        if user_url.match(self.page.url):
             return
-        await self.page.goto(JW_COURSE_SELECT_URL, wait_until="domcontentloaded")
-        await self.page.wait_for_url(JW_USER_URL, wait_until="domcontentloaded")
+        await self.page.goto(course_select, wait_until="domcontentloaded")
+        await self.page.wait_for_url(user_url, wait_until="domcontentloaded")
 
     async def _create_http_client(self) -> httpx.AsyncClient:
         cookies = httpx.Cookies()

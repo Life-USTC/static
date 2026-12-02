@@ -7,14 +7,16 @@ from unittest.mock import Mock
 from src.http import RequestSession
 from src.platforms.catalog.plans import (
     COURSE_MODULE_TABLE,
-    COURSE_MODULE_URL,
     PROGRAM_COURSES_TABLE,
     PROGRAM_INFO_TABLE,
-    PROGRAM_INFO_URL,
-    PROGRAM_TREE_URL,
     refresh_study_plans,
 )
 from src.sqlite_store import SQLiteModelStore
+
+API = "https://catalog.ustc.edu.cn/api/teach"
+PROGRAM_TREE_URL = f"{API}/program/tree"
+PROGRAM_INFO_URL = f"{API}/program/info"
+COURSE_MODULE_URL = f"{API}/course-module/info"
 
 
 def node(id_, *, public=None, children=(), code=None):

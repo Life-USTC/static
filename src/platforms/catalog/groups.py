@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import json
-import re
 from collections import defaultdict
-from typing import Literal, NamedTuple
-from urllib.parse import urljoin, urlsplit
+from typing import NamedTuple
 
-from bs4 import BeautifulSoup
-from pydantic import BaseModel, Field
 from sqlalchemy import Column, Index, Integer, Text, delete, select
 
 from src.batch import fetch_in_batches
 from src.http import RequestSession
 from src.platforms.catalog.api import catalog_json
+from src.school_core import decide, request, request_json
 from src.sqlite_store import SQLiteModelStore
 
 CATALOG_GROUP_ENTRIES = "catalog_teach_course_group_entries"
@@ -22,8 +18,6 @@ CATALOG_GROUP_ENDPOINTS = "catalog_teach_course_group_endpoints"
 CATALOG_GROUPS = "catalog_teach_course_groups"
 CATALOG_GROUP_MEMBERS = "catalog_teach_course_group_members"
 
-_COURSE_URL = "https://catalog.ustc.edu.cn/api/teach/course"
-_CATALOG_URL = "https://catalog.ustc.edu.cn/catalog"
 _MAX_CONCURRENT_REQUESTS = 3
 _BATCH_INTERVAL_SECONDS = 0.15
 
@@ -36,137 +30,37 @@ class _CatalogEntry(NamedTuple):
     name_en: str
 
 
-class _RouteName(BaseModel):
-    cn: str = Field(min_length=1)
-    en: str = Field(min_length=1)
-
-
-class _Route(BaseModel):
-    code: str = Field(pattern=r"^[A-Za-z0-9]+(?:[+_-][A-Za-z0-9]+)*$")
-    type: Literal["generic", "quality", "school"]
-    id: str
-    name: _RouteName
-
-
-# Parse only the browser's static route table and endpoint dispatch. Do not
-# execute JavaScript or use the broader college tree as a substitute registry.
-_IDENTIFIER = r"[A-Za-z_$][\w$]*"
-_KIND_CASE = (
-    rf"""case\s*["'](generic|quality|school)["']\s*:\s*"""
-    rf"""({_IDENTIFIER})\s*=\s*["'](public|quality|department)["']\s*;"""
-    r"\s*break\s*;?"
-)
-_DISPATCH = re.compile(
-    rf"switch\s*\(\s*{_IDENTIFIER}\s*\)\s*\{{"
-    rf"(?P<cases>(?:\s*(?:{_KIND_CASE})){{3}})"
-)
-_DISPATCH_CASE = re.compile(_KIND_CASE)
-_ROUTE_LOOKUP = re.compile(
-    rf"(?P<table>{_IDENTIFIER})\.find\(\s*\(?\s*(?P<entry>{_IDENTIFIER})\s*\)?\s*"
-    rf"""=>\s*(?P=entry)\.code\s*===\s*{_IDENTIFIER}\s*\)\.id\.split\(["']\+["']\)"""
-)
-_LITERAL_KEYS = re.compile(rf'"(?:[^"\\]|\\.)*"|({_IDENTIFIER})(?=\s*:)')
-_SOURCE_KINDS: dict[str, str] = {
-    "generic": "public",
-    "school": "department",
-    "quality": "quality",
-}
-
-
-def _browser_origin(url: str) -> bool:
-    actual = urlsplit(url)
-    return (actual.scheme, actual.netloc) == ("https", "catalog.ustc.edu.cn")
-
-
-def _literal_array(script: str, start: int) -> list:
-    # Quote JS object keys while leaving strings (including escaped quotes) intact.
-    # raw_decode stops at the end of the array; trailing JS must be a delimiter.
-    source = script[start : start + 65_536]
-    literal = _LITERAL_KEYS.sub(
-        lambda match: json.dumps(match[1]) if match[1] else match[0], source
-    )
-    rows, end = json.JSONDecoder().raw_decode(literal)
-    if not isinstance(rows, list) or not re.match(r"\s*[,;}]", literal[end:]):
-        raise ValueError("The school catalog route table is no longer a static literal")
-    return rows
-
-
-def _live_entries(script: str) -> tuple[_CatalogEntry, ...]:
-    try:
-        (dispatch,) = _DISPATCH.finditer(script)
-        cases = _DISPATCH_CASE.findall(dispatch["cases"])
-        (endpoint_kind,) = {variable for _, variable, _ in cases}
-    except ValueError as error:
-        raise ValueError("Cannot verify catalog browser endpoint dispatch") from error
-    if {kind: endpoint for kind, _, endpoint in cases} != _SOURCE_KINDS:
-        raise ValueError("Unexpected school catalog endpoint kind or duplicate case")
-    selection = script[dispatch.end() : dispatch.end() + 2_500]
-    routes = [match["table"] for match in _ROUTE_LOOKUP.finditer(selection)]
-    endpoint_kind = re.escape(endpoint_kind)
-    stem = rf"/api/teach/course/\$\{{{endpoint_kind}\}}"
-    if (
-        len(routes) != 2
-        or routes[0] != routes[1]
-        or not re.search(stem + rf"/\$\{{{_IDENTIFIER}\}}\x60", selection)
-        or not re.search(stem + r"\x60", selection)
-        or not re.search(
-            rf"/api/teach/course/department/\$\{{{_IDENTIFIER}\}}\x60", selection
-        )
-    ):
-        raise ValueError("Cannot verify the school catalog browser's endpoint paths")
-    table = re.escape(routes[0])
-    assignments = list(re.finditer(rf"(?<![\w$]){table}\s*=(?![=>])\s*", script))
-    mutation = re.search(
-        rf"(?<![\w$]){table}\s*\.\s*"
-        r"(?:push|pop|splice|shift|unshift|fill|reverse|sort|copyWithin)\s*\(",
-        script,
-    )
-    if len(assignments) != 1 or mutation:
-        raise ValueError("Cannot identify one static school catalog route table")
-    entries = {}
-    for row in _literal_array(script, assignments[0].end()):
-        route = _Route.model_validate(row)
-        kind = _SOURCE_KINDS[route.type]
-        if kind == "quality" and (route.code, route.id) == ("quality", "quality"):
-            source_ids = ("",)
-        elif kind != "quality" and re.fullmatch(r"[0-9]+(?:\+[0-9]+)*", route.id):
-            source_ids = tuple(route.id.split("+"))
-        else:
-            raise ValueError(
-                f"Invalid source IDs for school catalog route {route.code!r}"
-            )
-        if route.code in entries or len(set(source_ids)) != len(source_ids):
-            raise ValueError(f"Duplicate route or source ID for {route.code!r}")
-        entries[route.code] = _CatalogEntry(
-            route.code, kind, source_ids, route.name.cn, route.name.en
-        )
-    if not entries:
-        raise ValueError("The school catalog route table is empty")
-    return tuple(entries.values())
-
-
 async def _discover_browser_registry(
     session: RequestSession,
     *,
     revalidate: bool = False,
 ) -> tuple[str, tuple[_CatalogEntry, ...]]:
-    async def fetch(url: str):
-        if not _browser_origin(url):
-            raise ValueError("School catalog registry has an unexpected origin")
-        headers = {"Cache-Control": "no-cache"} if revalidate else None
-        response = await session.get(
-            url, timeout=30_000, transient_retries=1, headers=headers
+    async def fetch(operation: str, **args):
+        response = await request(
+            session,
+            operation,
+            {**args, "revalidate": revalidate},
+            timeout=30_000,
+            transient_retries=1,
         )
-        if not _browser_origin(response.url):
-            raise ValueError("School catalog registry redirected outside its origin")
         return response.url, await response.text()
 
-    page_url, html = await fetch(_CATALOG_URL)
-    scripts = BeautifulSoup(html, "html.parser").select("script[type=module][src]")
-    if len(scripts) != 1:
-        raise ValueError("Cannot identify one module script on the school catalog page")
-    script_url, script = await fetch(urljoin(page_url, str(scripts[0]["src"])))
-    return script_url, _live_entries(script)
+    page_url, html = await fetch("catalog.registryPage")
+    source = await decide("catalog.registryModule", {"url": page_url, "body": html})
+    script_url, script = await fetch(
+        "catalog.registryScript", base=page_url, source=source
+    )
+    rows = await decide("catalog.registryEntries", {"url": script_url, "body": script})
+    return script_url, tuple(
+        _CatalogEntry(
+            row["route_key"],
+            row["source_kind"],
+            tuple(row["source_ids"]),
+            row["name_cn"],
+            row["name_en"],
+        )
+        for row in rows
+    )
 
 
 # The browser translates these source department group keys before merging.
@@ -329,8 +223,14 @@ async def refresh_catalog_groups(
 
     async def fetch(source: tuple[str, str]) -> tuple:
         kind, id_ = source
-        url = f"{_COURSE_URL}/{kind}/{id_}".rstrip("/")
-        payload = await session.get_json(url, timeout=60_000, transient_retries=1)
+        url, payload = await request_json(
+            session,
+            "catalog.courseGroup",
+            {"kind": kind, "id": id_},
+            include_url=True,
+            timeout=60_000,
+            transient_retries=1,
+        )
         return source, url, (sources[source], *_project(kind, id_, payload, url))
 
     snapshots = await fetch_in_batches(
