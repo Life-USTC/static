@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
-from patchright.async_api import BrowserContext, Locator, Page
+from patchright.async_api import BrowserContext, JSHandle, Locator, Page
 from patchright.async_api import Error as BrowserError
 
 from src.http import RequestSession
@@ -182,15 +182,19 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_success_url_takes_precedence_over_visible_forms(self) -> None:
         session = self.create_session()
-        session.page = page = MagicMock(spec=Page, url="https://example.test/done")
+        session.page = page = MagicMock(spec=Page, url="https://id.ustc.edu.cn/done")
         form = MagicMock(spec=Locator)
+        handle = MagicMock(spec=JSHandle)
+        handle.json_value.return_value = "rejected"
+        page.wait_for_function.return_value = handle
         self.assertEqual(
             await session._wait_for_login_step(
-                re.compile("/done$"), {_LoginStep.PASSWORD: form}
+                re.compile("/done$"), {_LoginStep.PASSWORD: form}, watch_failure=True
             ),
             _LoginStep.COMPLETE,
         )
         page.wait_for_url.assert_awaited_once()
+        handle.dispose.assert_awaited_once()
 
     async def test_tab_wait_cannot_preempt_a_visible_higher_priority_step(self) -> None:
         async def pending(*_args, **_kwargs):
@@ -229,7 +233,7 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
                 session,
                 "_wait_for_login_step",
                 side_effect=[_LoginStep.PASSWORD, _LoginStep.TOTP, _LoginStep.COMPLETE],
-            ),
+            ) as wait,
             self.assertLogs(session.logger) as logs,
         ):
             async with asyncio.timeout(60) as deadline:
@@ -240,11 +244,102 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
         locators["input.opt_code_input:visible"].fill.assert_awaited_once_with("123456")
         locators['button[type="submit"]:visible'].click.assert_awaited_once()
         page.get_by_role.return_value.click.assert_not_awaited()
+        self.assertEqual(
+            [invocation.kwargs["watch_failure"] for invocation in wait.await_args_list],
+            [False, True, True],
+        )
         log_messages = "\n".join(logs.output)
         self.assertIn("OTP input filled", log_messages)
         self.assertIn("OTP submit clicked", log_messages)
         self.assertIn("OTP callback reached", log_messages)
         self.assertNotIn("123456", log_messages)
+
+    async def test_submitted_login_reports_rejection_without_retrying(self) -> None:
+        async def pending(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        async def verify(result: str, message: str) -> None:
+            session = self.create_session()
+            session.attempts = 3
+            session.context = MagicMock(spec=BrowserContext)
+            session.page = page = MagicMock(
+                spec=Page, url="https://passport.ustc.edu.cn/cas/login"
+            )
+            page.wait_for_url.side_effect = pending
+            handle = MagicMock(spec=JSHandle)
+            handle.json_value.return_value = result
+            page.wait_for_function.return_value = handle
+
+            async def finish(target, _deadline):
+                await session._wait_for_login_step(
+                    re.compile(target), {}, watch_failure=True
+                )
+
+            with (
+                patch.object(session, "_finish_login", side_effect=finish),
+                self.assertRaisesRegex(ValueError, f"^{message}$"),
+            ):
+                await session._login()
+            page.goto.assert_awaited_once()
+            handle.dispose.assert_awaited_once()
+
+        for result, message in (
+            ("rejected", "School login was rejected"),
+            ("captcha", "School login requires a CAPTCHA"),
+        ):
+            with self.subTest(result=result):
+                await verify(result, message)
+
+    async def test_optional_watcher_failure_preserves_pending_sign_in(self) -> None:
+        async def verify(outcome: _LoginStep) -> None:
+            session = self.create_session()
+            session.page = page = MagicMock(
+                spec=Page, url="https://id.ustc.edu.cn/cas/login"
+            )
+            body_failed = asyncio.Event()
+            ready = asyncio.Event()
+            handle = MagicMock(spec=JSHandle)
+
+            async def unreadable():
+                body_failed.set()
+                raise BrowserError("private error from the browser")
+
+            async def wait_for_step(*_args, **_kwargs):
+                await ready.wait()
+
+            async def wait_for_url(*_args, **_kwargs):
+                await ready.wait()
+                page.url = "https://id.ustc.edu.cn/cas-success"
+
+            async def pending_url(*_args, **_kwargs):
+                await asyncio.Event().wait()
+
+            page.wait_for_url.side_effect = (
+                wait_for_url if outcome is _LoginStep.COMPLETE else pending_url
+            )
+            form = MagicMock(spec=Locator)
+            form.wait_for.side_effect = wait_for_step
+            handle.json_value.side_effect = unreadable
+            page.wait_for_function.return_value = handle
+            forms: dict[_LoginStep, Locator] = (
+                {_LoginStep.TOTP: form} if outcome is _LoginStep.TOTP else {}
+            )
+            async with asyncio.timeout(2):
+                wait = asyncio.create_task(
+                    session._wait_for_login_step(
+                        re.compile("/cas-success$"), forms, watch_failure=True
+                    )
+                )
+                await body_failed.wait()
+                done, _ = await asyncio.wait([wait], timeout=0.01)
+                self.assertFalse(done)
+                ready.set()
+                self.assertEqual(await wait, outcome)
+            handle.dispose.assert_awaited_once()
+
+        for outcome in (_LoginStep.TOTP, _LoginStep.COMPLETE):
+            with self.subTest(outcome=outcome):
+                await verify(outcome)
 
     async def test_otp_preserves_a_bounded_verification_window(self) -> None:
         session = self.create_session("123456")
@@ -265,10 +360,18 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
                         session,
                         "_wait_for_login_step",
                         side_effect=[_LoginStep.TOTP, _LoginStep.COMPLETE],
-                    ),
-                    patch.object(session, "_submit_totp"),
+                    ) as wait,
+                    patch.object(session, "_submit_totp") as submit,
                 ):
                     await session._finish_login("/done", deadline)
+                submit.assert_awaited_once()
+                self.assertEqual(
+                    [
+                        invocation.kwargs["watch_failure"]
+                        for invocation in wait.await_args_list
+                    ],
+                    [False, True],
+                )
                 if minimum is None:
                     deadline.reschedule.assert_not_called()
                 else:

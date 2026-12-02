@@ -247,8 +247,51 @@ class USTCSession:
     async def __aexit__(self, *_):
         await self.resources.aclose()
 
+    async def _wait_for_login_rejection(self) -> str | None:
+        handle = await self.page.wait_for_function(
+            """() => {
+                if (location.origin !== "https://id.ustc.edu.cn" &&
+                    location.origin !== "https://passport.ustc.edu.cn") return false;
+
+                const visible = element => {
+                    const bounds = element?.getBoundingClientRect();
+                    if (!bounds?.width || !bounds.height ||
+                        getComputedStyle(element).visibility !== "visible") {
+                        return false;
+                    }
+                    for (let node = element; node; node = node.parentElement) {
+                        if (getComputedStyle(node).opacity === "0") return false;
+                    }
+                    return true;
+                };
+
+                const errors = document.querySelectorAll("#login-error-msg");
+                const rejected = [...errors].some(
+                    error => visible(error) && error.innerText?.trim()
+                );
+                if (rejected) return "rejected";
+                const captchas = document.querySelectorAll(
+                    'input[name="captcha_code"]'
+                );
+                return [...captchas].some(visible) ? "captcha" : false;
+            }"""
+        )
+        try:
+            result = await handle.json_value()
+        finally:
+            await handle.dispose()
+        if result == "captcha":
+            return "School login requires a CAPTCHA"
+        if result == "rejected":
+            return "School login was rejected"
+        return None
+
     async def _wait_for_login_step(
-        self, target: re.Pattern[str], forms: dict[_LoginStep, Locator]
+        self,
+        target: re.Pattern[str],
+        forms: dict[_LoginStep, Locator],
+        *,
+        watch_failure: bool = False,
     ) -> _LoginStep:
         tasks = {
             _LoginStep.COMPLETE: asyncio.create_task(
@@ -259,16 +302,35 @@ class USTCSession:
                 for step, form in forms.items()
             },
         }
+        rejection = (
+            asyncio.create_task(self._wait_for_login_rejection())
+            if watch_failure
+            else None
+        )
+        waiters = [*tasks.values(), *([rejection] if rejection is not None else [])]
         try:
-            await asyncio.wait(tasks.values(), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            message = None
+            if rejection is not None and rejection in done:
+                if not rejection.cancelled() and rejection.exception() is None:
+                    message = rejection.result()
+                if message is None and len(done) == 1:
+                    await asyncio.wait(
+                        tasks.values(), return_when=asyncio.FIRST_COMPLETED
+                    )
             ready = next(
                 (
                     step
                     for step, task in tasks.items()
-                    if task.done() and task.exception() is None
+                    if task.done() and not task.cancelled() and task.exception() is None
                 ),
                 None,
             )
+            if ready is _LoginStep.COMPLETE or target.search(self.page.url):
+                await tasks[_LoginStep.COMPLETE]
+                return _LoginStep.COMPLETE
+            if message is not None:
+                raise ValueError(message)
             if ready in (_LoginStep.PASSWORD_TAB, _LoginStep.TOTP_TAB):
                 for preferred, form in forms.items():
                     if preferred is ready:
@@ -276,18 +338,18 @@ class USTCSession:
                     if await form.is_visible():
                         ready = preferred
                         break
-            if target.search(self.page.url):
-                await tasks[_LoginStep.COMPLETE]
-                return _LoginStep.COMPLETE
+                if target.search(self.page.url):
+                    await tasks[_LoginStep.COMPLETE]
+                    return _LoginStep.COMPLETE
             if ready is not None:
                 return ready
-            # This path preserves the browser error if the page closed or timed out.
+            # Preserve the browser error when a required wait times out or fails.
             next(task for task in tasks.values() if task.done()).result()
             raise AssertionError("No sign-in step became ready")
         finally:
-            for task in tasks.values():
+            for task in waiters:
                 task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            await asyncio.gather(*waiters, return_exceptions=True)
 
     async def _finish_login(self, target: str, deadline: asyncio.Timeout) -> None:
         success = re.compile(target)
@@ -352,6 +414,7 @@ class USTCSession:
                     .get_by_role("tab", name=controls["otp_tab"], exact=True)
                 ),
             }
+            submitted = False
             while line := await stdout.readline():
                 request = json.loads(line)
                 operation = request["operation"]
@@ -370,7 +433,9 @@ class USTCSession:
                     selected = {
                         _LoginStep(step): forms[step] for step in request["steps"]
                     }
-                    step = await self._wait_for_login_step(success, selected)
+                    step = await self._wait_for_login_step(
+                        success, selected, watch_failure=submitted
+                    )
                     await reply({"operation": "result", "step": step})
                     continue
                 if operation != "act":
@@ -381,6 +446,7 @@ class USTCSession:
                     await username.fill(self.username)
                     await password.fill(self.password)
                     await submit.click(no_wait_after=True)
+                    submitted = True
                 elif step is _LoginStep.TOTP:
                     if "timeout_ms" in request:
                         expires = deadline.when()
@@ -393,6 +459,7 @@ class USTCSession:
                     else:
                         await self._submit_totp(code, otp_submit, request["code"])
                         callback_started = monotonic()
+                        submitted = True
                 elif step in (_LoginStep.PASSWORD_TAB, _LoginStep.TOTP_TAB):
                     await forms[step].click()
                 else:
