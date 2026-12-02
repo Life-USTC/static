@@ -2,11 +2,16 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
+
 import main
 from main import _run_builders
+from src.http import RequestSession
+from src.platforms.catalog.session import CatalogSession
 
 
 class BuilderIsolationTest(unittest.IsolatedAsyncioTestCase):
@@ -69,3 +74,40 @@ class BuilderIsolationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sessions), 2)
         self.assertIs(sessions[0], sessions[1])
         self.assertTrue(sessions[0].client.is_closed)
+
+    async def test_required_catalog_login_precedes_all_collectors(self) -> None:
+        events = []
+        sessions = []
+
+        async with httpx.AsyncClient() as client:
+
+            @asynccontextmanager
+            async def sign_in():
+                events.append("login")
+                yield RequestSession(client=client, page=None, timeout_ms=45_000)
+                events.append("logout")
+
+            async def collect(session, store):
+                events.append("collect")
+                sessions.append(session)
+
+            auth = sign_in()
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                patch.dict(os.environ, {"USTC_CATALOG_REQUIRE_LOGIN": "1"}, clear=True),
+                patch.object(main, "__file__", str(Path(directory) / "main.py")),
+                patch.object(main, "load_dotenv"),
+                patch("sys.argv", ["main.py", "--catalog-relationships"]),
+                patch.object(main, "refresh_catalog_groups", collect),
+                patch.object(main, "refresh_study_plans", collect),
+                patch.object(main, "export_upstream_schemas", return_value=[]),
+                patch.object(main, "USTCSession", return_value=auth) as authenticate,
+            ):
+                await main._main()
+
+            authenticate.assert_called_once_with(catalog_login=True, jw_login=False)
+            self.assertEqual(events, ["login", "collect", "collect", "logout"])
+            self.assertIs(sessions[0], sessions[1])
+            self.assertIsInstance(sessions[0], CatalogSession)
+            self.assertIs(sessions[0].client, client)
+            self.assertEqual(sessions[0].timeout_ms, 45_000)
