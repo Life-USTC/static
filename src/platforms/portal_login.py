@@ -105,6 +105,10 @@ async def login(
                         headers=headers,
                         content=base64.b64decode(action.get("body") or ""),
                         follow_redirects=False,
+                        # The surrounding deadline bounds the whole protocol;
+                        # HTTPX's default five-second hop timeout is too short
+                        # for CAS callbacks when several collectors sign in.
+                        timeout=timeout_ms / 1000,
                         extensions={"portal_cookie_header": cookie},
                     ) as response:
                         body = bytearray()
@@ -121,6 +125,8 @@ async def login(
                             "body": base64.b64encode(body).decode(),
                         }
                     await reply(result)
+                except httpx.TimeoutException:
+                    await reply({"error": True, "error_kind": "timeout"})
                 except Exception:
                     await reply({"error": True})
             raise RuntimeError("Portal authentication helper ended unexpectedly")

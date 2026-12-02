@@ -36,10 +36,16 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 `SOURCEID_TGC` 后才为 Catalog / JW 获取业务会话。没有匹配身份、切换失败或 token 失效时
 会停止认证，不会回退到密码或 TOTP。token 失效需要更新配置；此实现不负责签发或续期 token。
 `USTC_TIMEOUT_MS` 控制认证时限（默认 60000，最大 180000 毫秒）。
+认证 HTTP 请求遵守该时限，不使用 HTTPX 默认的 5 秒单次请求时限。
+并发采集时 CAS 回调可能超过 5 秒；超时会标明认证阶段，而不会误报 token 失效。
 
 构建工作流读取同名 token Secret 和身份 Variable。切换生产配置前，需完成真实身份切换和
 业务端读取验收；离线夹具不证明当前上游协议可用。测试和开发期间不要输出 token、Cookie、
 身份列表或带认证参数的 URL。
+
+正式工作流的 `Collector completeness` 独立检查所有选中采集器的本次结果。
+失败时仍可发布带 `health: degraded` 的缓存快照，但工作流不会因此显示整体成功；
+完整验收要求各采集器均为 `ok`，且线上快照为 `health: complete`。
 
 ```sh
 go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"

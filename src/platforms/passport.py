@@ -44,6 +44,7 @@ def _create_request_http_client(
     return httpx.AsyncClient(
         cookies=cookies.jar,
         follow_redirects=True,
+        timeout=school_timeout_ms() / 1000,
         trust_env=False,
         limits=httpx.Limits(max_connections=3, max_keepalive_connections=3),
         event_hooks={"request": [apply_cookie_scope]},
