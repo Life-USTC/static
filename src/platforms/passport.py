@@ -4,13 +4,15 @@ import asyncio
 import logging
 import os
 import re
-from contextlib import AsyncExitStack
-from urllib.parse import urlsplit
+from contextlib import AsyncExitStack, asynccontextmanager
+from enum import Enum, auto
+from time import monotonic, time
 
 import httpx
 from dotenv import load_dotenv
+from patchright.async_api import Error as BrowserError
+from patchright.async_api import Locator, async_playwright
 from patchright.async_api import TimeoutError as BrowserTimeoutError
-from patchright.async_api import async_playwright
 from pyotp import TOTP, parse_uri
 from tenacity import (
     AsyncRetrying,
@@ -30,6 +32,14 @@ JW_COURSE_SELECT_URL = "https://jw.ustc.edu.cn/for-std/course-select"
 JW_USER_URL = re.compile(
     r"^https://jw\.ustc\.edu\.cn/for-std/course-select/(?:[^/?#]+/)*\d+(?:[/?#]|$)"
 )
+
+
+class _LoginStep(Enum):
+    COMPLETE = auto()
+    PASSWORD = auto()
+    TOTP = auto()
+    PASSWORD_TAB = auto()
+    TOTP_TAB = auto()
 
 
 def _create_request_http_client(
@@ -54,11 +64,13 @@ class USTCSession:
         *,
         after_login_services: bool = True,
         catalog_login: bool = True,
+        jw_login: bool = True,
     ):
         load_dotenv()
         self.headless = headless
         self.after_login_services = after_login_services
         self.catalog_login = catalog_login
+        self.jw_login = jw_login
         self.timeout_ms = int(os.getenv("USTC_TIMEOUT_MS", "60000"))
         if self.timeout_ms <= 0:
             raise ValueError("USTC_TIMEOUT_MS must be positive")
@@ -105,96 +117,127 @@ class USTCSession:
     async def __aexit__(self, *_):
         await self.resources.aclose()
 
-    async def _next_form(self, target: str, previous: str):
-        waits = {
-            "done": self.page.wait_for_url(
-                re.compile(target), wait_until="domcontentloaded"
-            )
+    async def _wait_for_login_step(
+        self, target: re.Pattern[str], forms: dict[_LoginStep, Locator]
+    ) -> _LoginStep:
+        tasks = {
+            _LoginStep.COMPLETE: asyncio.create_task(
+                self.page.wait_for_url(target, wait_until="domcontentloaded")
+            ),
+            **{
+                step: asyncio.create_task(form.wait_for(state="visible"))
+                for step, form in forms.items()
+            },
         }
-        if previous != "credentials":
-            waits["credentials"] = self.page.locator("#nameInput").wait_for(
-                state="visible"
-            )
-        if previous != "totp":
-            waits["totp"] = self.page.get_by_role(
-                "tab", name="动态口令", exact=True
-            ).wait_for(state="visible")
-        tasks = {stage: asyncio.create_task(wait) for stage, wait in waits.items()}
         try:
-            done, _ = await asyncio.wait(
-                tasks.values(), return_when=asyncio.FIRST_COMPLETED
-            )
-            for stage, task in tasks.items():
-                if task in done:
-                    task.result()
-                    return stage
+            await asyncio.wait(tasks.values(), return_when=asyncio.FIRST_COMPLETED)
+            if target.search(self.page.url):
+                await tasks[_LoginStep.COMPLETE]
+                return _LoginStep.COMPLETE
+            for step, task in tasks.items():
+                if task.done() and task.exception() is None:
+                    return step
+            # This path preserves the browser error if the page closed or timed out.
+            next(task for task in tasks.values() if task.done()).result()
+            raise AssertionError("No sign-in step became ready")
         finally:
             for task in tasks.values():
                 task.cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
-    async def _finish_login(self, target: str):
-        previous = ""
-        seen = set()
+    async def _finish_login(self, target: str) -> None:
+        success = re.compile(target)
+        username = self.page.locator("#nameInput:visible")
+        password = self.page.locator('input[type="password"]:visible')
+        submit = self.page.locator("button#submitBtn:visible")
+        password_form = (
+            self.page.locator("body")
+            .filter(has=username)
+            .filter(has=password)
+            .filter(has=submit)
+        )
+        code = self.page.locator("input.opt_code_input:visible")
+        password_tab = self.page.get_by_role("tab", name="账号密码", exact=True)
+        totp_tab = (
+            self.page.locator("body")
+            .filter(has_not=username)
+            .get_by_role("tab", name="动态口令", exact=True)
+        )
+
+        forms = {
+            _LoginStep.PASSWORD: password_form,
+            _LoginStep.TOTP: code,
+            _LoginStep.PASSWORD_TAB: password_tab,
+            _LoginStep.TOTP_TAB: totp_tab,
+        }
+        step = await self._wait_for_login_step(success, forms)
+        if step is _LoginStep.PASSWORD_TAB:
+            await password_tab.click()
+            step = await self._wait_for_login_step(
+                success, {_LoginStep.PASSWORD: password_form, _LoginStep.TOTP: code}
+            )
+        if step is _LoginStep.PASSWORD:
+            self.logger.info("School authentication: credentials")
+            await username.fill(self.username)
+            await password.fill(self.password)
+            await submit.click(no_wait_after=True)
+            step = await self._wait_for_login_step(
+                success, {_LoginStep.TOTP: code, _LoginStep.TOTP_TAB: totp_tab}
+            )
+        if step is _LoginStep.TOTP_TAB:
+            await totp_tab.click()
+            step = await self._wait_for_login_step(success, {_LoginStep.TOTP: code})
+        if step is _LoginStep.TOTP:
+            self.logger.info("School authentication: totp")
+            await self._submit_totp(code)
+            step = await self._wait_for_login_step(
+                success, {_LoginStep.PASSWORD: password_form}
+            )
+        if step is not _LoginStep.COMPLETE:
+            raise ValueError("School login returned to the password form after OTP")
+
+    async def _submit_totp(self, code: Locator) -> None:
+        if self.totp is None:
+            raise ValueError("School login requires USTC_PASSPORT_TOTP_URL")
+        now = time()
+        remaining = self.totp.interval - now % self.totp.interval
+        if remaining < min(2, self.totp.interval / 2):
+            await asyncio.sleep(remaining)
+            now = time()
+        await code.fill(self.totp.at(int(now)))
+        await self.page.locator('button[type="submit"]:visible').click(
+            no_wait_after=True
+        )
+
+    @asynccontextmanager
+    async def _authentication_time(self, service: str):
+        self.logger.info("%s sign-in started", service)
+        started = monotonic()
         try:
             async with asyncio.timeout(self.timeout_ms / 1000):
-                while True:
-                    stage = await self._next_form(target, previous)
-                    if stage == "done":
-                        return
-                    if stage in seen:
-                        raise ValueError(
-                            "School login returned to an already submitted form"
-                        )
-                    seen.add(stage)
-                    self.logger.info("School authentication: %s", stage)
-                    if stage == "credentials":
-                        await self.page.locator("#nameInput").fill(self.username)
-                        await self.page.locator('input[type="password"]:visible').fill(
-                            self.password
-                        )
-                        await self.page.locator("button#submitBtn").click()
-                    elif stage == "totp":
-                        if self.totp is None:
-                            raise ValueError(
-                                "School login requires USTC_PASSPORT_TOTP_URL"
-                            )
-                        await self.page.get_by_role(
-                            "tab", name="动态口令", exact=True
-                        ).click()
-                        code = self.page.locator("input.opt_code_input:visible")
-                        await code.wait_for(state="visible")
-                        await code.fill(self.totp.now())
-                        await self.page.locator('button[type="submit"]:visible').click()
-                    previous = stage
+                yield
         except (TimeoutError, BrowserTimeoutError):
-            controls = await self.page.locator("input, [role=tab]").evaluate_all(
-                "nodes => nodes.filter(n => n.getClientRects().length).map(n => "
-                "n.tagName === 'INPUT' ? n.type + ':' + n.name : n.textContent.trim())"
-            )
-            self.logger.warning(
-                "School login stalled on %s; visible controls: %s",
-                urlsplit(self.page.url).hostname,
-                controls,
-            )
-            raise
+            raise TimeoutError(
+                f"{service} sign-in timed out after {monotonic() - started:.1f}s"
+            ) from None
+        except BrowserError:
+            raise RuntimeError(f"{service} sign-in failed in the browser") from None
+        self.logger.info(
+            "%s sign-in completed in %.1fs", service, monotonic() - started
+        )
 
     async def _login(self):
         async def attempt():
-            await self.context.clear_cookies()
-            await self.page.goto(
-                "https://id.ustc.edu.cn",
-                wait_until="domcontentloaded",
-                timeout=self.timeout_ms,
-            )
-            password_tab = self.page.get_by_role("tab", name="账号密码", exact=True)
-            if await password_tab.is_visible():
-                await password_tab.click()
-            await self._finish_login("cas-success")
+            async with self._authentication_time("Passport"):
+                await self.context.clear_cookies()
+                await self.page.goto(
+                    "https://id.ustc.edu.cn", wait_until="domcontentloaded"
+                )
+                await self._finish_login("cas-success")
 
         await AsyncRetrying(
             stop=stop_after_attempt(self.attempts),
-            retry=retry_if_exception_type((BrowserTimeoutError, TimeoutError)),
+            retry=retry_if_exception_type(TimeoutError),
             wait=wait_exponential(multiplier=1, max=10),
             before_sleep=lambda state: self.logger.warning(
                 "School login timeout; retry %s/%s", state.attempt_number, self.attempts
@@ -204,32 +247,30 @@ class USTCSession:
 
     async def _after_login(self):
         if self.catalog_login:
-            await self.page.goto(
-                CATALOG_SSO_URL, wait_until="domcontentloaded", timeout=self.timeout_ms
-            )
-            await self._finish_login(
-                r"^https://catalog\.ustc\.edu\.cn/(?!ustc_cas_login)"
-            )
-        await self.page.goto(
-            JW_COURSE_SELECT_URL, wait_until="domcontentloaded", timeout=self.timeout_ms
-        )
+            async with self._authentication_time("Catalog"):
+                await self.page.goto(CATALOG_SSO_URL, wait_until="domcontentloaded")
+                await self._finish_login(
+                    r"^https://catalog\.ustc\.edu\.cn/(?!ustc_cas_login)"
+                )
+        if self.jw_login:
+            async with self._authentication_time("JW"):
+                await self._login_jw()
+
+    async def _login_jw(self) -> None:
+        await self.page.goto(JW_COURSE_SELECT_URL, wait_until="domcontentloaded")
         if JW_USER_URL.match(self.page.url):
             return
         if "jw.ustc.edu.cn/login" in self.page.url:
             await self.page.get_by_role("link", name="统一身份认证登录").click()
         else:
-            await self.page.goto(
-                JW_SSO_URL, wait_until="domcontentloaded", timeout=self.timeout_ms
-            )
+            await self.page.goto(JW_SSO_URL, wait_until="domcontentloaded")
         await self._finish_login(
             r"^https://jw\.ustc\.edu\.cn/(?!login(?:[/?#]|$)|ucas-sso/login)"
         )
-        await self.page.goto(
-            JW_COURSE_SELECT_URL, wait_until="domcontentloaded", timeout=self.timeout_ms
-        )
-        await self.page.wait_for_url(
-            JW_USER_URL, wait_until="domcontentloaded", timeout=self.timeout_ms
-        )
+        if JW_USER_URL.match(self.page.url):
+            return
+        await self.page.goto(JW_COURSE_SELECT_URL, wait_until="domcontentloaded")
+        await self.page.wait_for_url(JW_USER_URL, wait_until="domcontentloaded")
 
     async def _create_http_client(self) -> httpx.AsyncClient:
         cookies = httpx.Cookies()
