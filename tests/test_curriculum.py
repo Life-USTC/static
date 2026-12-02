@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 from json import JSONDecodeError
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -241,7 +240,10 @@ class JwScheduleChunkTest(unittest.IsolatedAsyncioTestCase):
                     contracts=ObservedContractCollector(),
                     semester_id="401",
                     catalog_response=TeachLessonListResponse(root=[]),
-                    courses=[SimpleNamespace(id=i) for i in range(101)],
+                    courses=[
+                        _catalog_lesson(i, course_id=None, course_code=None)
+                        for i in range(101)
+                    ],
                 )
 
             metadata_key = _jw_schedule_expected_chunk_count_key("401")
@@ -302,7 +304,10 @@ class JwScheduleChunkTest(unittest.IsolatedAsyncioTestCase):
                     contracts=ObservedContractCollector(),
                     semester_id="401",
                     catalog_response=TeachLessonListResponse(root=[]),
-                    courses=[SimpleNamespace(id=i) for i in range(101)],
+                    courses=[
+                        _catalog_lesson(i, course_id=None, course_code=None)
+                        for i in range(101)
+                    ],
                 )
 
             complete = _has_cached_jw_schedule(store, "401")
@@ -349,12 +354,12 @@ class HistoricalSemesterFetchTest(unittest.IsolatedAsyncioTestCase):
                             contracts=ObservedContractCollector(),
                             semester_id=semester_id,
                         )
-                    self.assertEqual(
-                        lessons.await_args.kwargs["semester_id"], semester_id
-                    )
-                    self.assertEqual(
-                        exams.await_args.kwargs["semester_id"], semester_id
-                    )
+                    for request in (lessons, exams):
+                        request.assert_awaited_once()
+                        self.assertEqual(
+                            request.await_args_list[0].kwargs["semester_id"],
+                            semester_id,
+                        )
                     jw.assert_not_awaited()
                     self.assertEqual(
                         _cached_fresh_lesson_semester_ids(
@@ -627,7 +632,7 @@ class HistoricalSemesterFetchTest(unittest.IsolatedAsyncioTestCase):
                         contracts=ObservedContractCollector(),
                         semester_id="201",
                         catalog_response=TeachLessonListResponse(root=[]),
-                        courses=[SimpleNamespace(id=1)],
+                        courses=[_catalog_lesson(1, course_id=None, course_code=None)],
                     )
                 self.assertFalse(_has_cached_jw_schedule(store, "201"))
             finally:
@@ -718,8 +723,8 @@ class CurriculumRefreshTest(unittest.IsolatedAsyncioTestCase):
                 exams.return_value = []
                 await make_curriculum()
                 lessons.assert_not_awaited()
-                self.assertEqual(exams.await_count, 1)
-                self.assertEqual(exams.await_args.kwargs["semester_id"], "201")
+                exams.assert_awaited_once()
+                self.assertEqual(exams.await_args_list[0].kwargs["semester_id"], "201")
                 store = SQLiteModelStore(root / "life-ustc-static.sqlite", reset=False)
                 try:
                     metadata = dict(

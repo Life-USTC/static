@@ -29,8 +29,8 @@ jobs:
         run: uv run ruff check . --output-format=github
       - name: Ruff format
         run: uv run ruff format --check .
-      - name: Type check collectors
-        run: uv run ty check src tools main.py
+      - name: Type check the repository
+        run: uv run ty check .
       - name: Run tests and check source coverage
         run: |
           uv run coverage run --include="$PWD/src/*,$PWD/tools/*,$PWD/main.py" -m unittest discover -s tests -p 'test_*.py'

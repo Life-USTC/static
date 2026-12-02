@@ -6,6 +6,8 @@ from weakref import WeakKeyDictionary
 
 import httpx
 from bs4 import BeautifulSoup
+from sqlalchemy import Column, ForeignKey, Integer, Text, func, literal, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from src.batch import fetch_in_batches, refresh_due
 from src.http import RequestSession
@@ -147,22 +149,28 @@ def _parse_room_types(payload: dict) -> list[RoomType]:
 
 
 def _missing_room_type_semesters(store: SQLiteModelStore) -> dict[int, set[str]]:
-    rows = store.conn.execute(
-        """
-        SELECT DISTINCT lesson.roomTypeId, fetched.context
-        FROM jw_ws_schedule_table_datum_result_lessonList AS lesson
-        JOIN upstream_fetches AS fetched ON fetched.id = lesson.fetch_id
-        WHERE lesson.roomTypeId IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM jw_room_types AS known
-                          WHERE known.id = lesson.roomTypeId)
-          AND NOT EXISTS (
-            SELECT 1
-            FROM jw_ws_schedule_table_datum_result_scheduleList_room_roomType AS known
-            WHERE known.id = lesson.roomTypeId
-              AND TRIM(COALESCE(known.code, '')) != ''
-              AND TRIM(COALESCE(known.nameZh, '')) != ''
-          )
-        """
+    lessons = store.table("jw_ws_schedule_table_datum_result_lessonList")
+    fetches = store.table("upstream_fetches")
+    room_types = store.table("jw_room_types")
+    scheduled_room_types = store.table(
+        "jw_ws_schedule_table_datum_result_scheduleList_room_roomType"
+    )
+    room_type_id = lessons.c["roomTypeId"]
+    known = select(room_types.c.id).where(room_types.c.id == room_type_id).exists()
+    scheduled = (
+        select(scheduled_room_types.c.id)
+        .where(
+            scheduled_room_types.c.id == room_type_id,
+            func.trim(func.coalesce(scheduled_room_types.c.code, "")) != "",
+            func.trim(func.coalesce(scheduled_room_types.c["nameZh"], "")) != "",
+        )
+        .exists()
+    )
+    rows = store.session.execute(
+        select(room_type_id, fetches.c.context)
+        .select_from(lessons.join(fetches, fetches.c.id == lessons.c.fetch_id))
+        .where(room_type_id.is_not(None), ~known, ~scheduled)
+        .distinct()
     )
     result: dict[int, set[str]] = {}
     for room_type_id, context in rows:
@@ -175,13 +183,7 @@ async def ensure_room_types(
     *, session: RequestSession, store: SQLiteModelStore
 ) -> None:
     """Refresh the small supplemental dictionary from current authoritative objects."""
-    previous_fetches = [
-        row[0]
-        for row in store.conn.execute(
-            "SELECT id FROM upstream_fetches WHERE source = ?", (ROOM_TYPE_SOURCE,)
-        )
-    ]
-    store.delete_fetches(previous_fetches)
+    store.delete_source_fetches(ROOM_TYPE_SOURCE)
     attempted: set[str] = set()
     while missing := _missing_room_type_semesters(store):
         candidates = set().union(*missing.values()) - attempted
@@ -224,19 +226,29 @@ async def ensure_room_types(
         fetch_id = store.record_fetch(
             source=ROOM_TYPE_SOURCE, method="GET", url=url, context=context
         )
-        store.conn.executemany(
-            """
-            INSERT INTO jw_room_types(id, semester_id, code, nameZh, nameEn, fetch_id)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id, semester_id) DO UPDATE SET
-              code=excluded.code, nameZh=excluded.nameZh, nameEn=excluded.nameEn,
-              fetch_id=excluded.fetch_id
-            """,
-            [
-                (item.id, semester_id, item.code, item.nameZh, item.nameEn, fetch_id)
-                for item in room_types
-            ],
-        )
+        if room_types:
+            table = store.table("jw_room_types")
+            statement = sqlite_insert(table)
+            store.session.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[table.c.id, table.c.semester_id],
+                    set_={
+                        key: statement.excluded[key]
+                        for key in ("code", "nameZh", "nameEn", "fetch_id")
+                    },
+                ),
+                [
+                    {
+                        "id": item.id,
+                        "semester_id": semester_id,
+                        "code": item.code,
+                        "nameZh": item.nameZh,
+                        "nameEn": item.nameEn,
+                        "fetch_id": fetch_id,
+                    }
+                    for item in room_types
+                ],
+            )
     store.put_metadata({"jw_room_types_status": "complete"})
 
 
@@ -332,29 +344,41 @@ def _profile(course, lesson=None):
 def _write_profiles(
     store, table, rows, fetch_id, semester_id, *, replace_from: list[str] | None = None
 ):
-    update_filter = ""
-    if replace_from is not None:
-        placeholders = ", ".join("?" for _ in replace_from)
-        update_filter = f" WHERE {table}.semester_id IN ({placeholders})"
-    store.conn.executemany(
-        f"INSERT INTO {table}(id,code,payload_json,semester_id,fetch_id,courseId) "
-        "VALUES (?,?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET code=excluded.code, "
-        "payload_json=excluded.payload_json, "
-        "semester_id=excluded.semester_id, fetch_id=excluded.fetch_id, "
-        "courseId=excluded.courseId" + update_filter,
-        [
-            (
-                row["id"],
-                row["code"],
-                json.dumps(row, ensure_ascii=False, separators=(",", ":")),
-                semester_id,
-                fetch_id,
-                row.get("courseId"),
-                *(replace_from or ()),
-            )
-            for row in rows
-        ],
+    records = [
+        {
+            "id": row["id"],
+            "code": row["code"],
+            "payload_json": json.dumps(row, ensure_ascii=False, separators=(",", ":")),
+            "semester_id": semester_id,
+            "fetch_id": fetch_id,
+            "courseId": row.get("courseId"),
+        }
+        for row in rows
+    ]
+    if not records:
+        return
+    profiles = store.table(table)
+    statement = sqlite_insert(profiles)
+    store.session.execute(
+        statement.on_conflict_do_update(
+            index_elements=[profiles.c.id],
+            set_={
+                key: statement.excluded[key]
+                for key in (
+                    "code",
+                    "payload_json",
+                    "semester_id",
+                    "fetch_id",
+                    "courseId",
+                )
+            },
+            where=(
+                profiles.c.semester_id.in_([literal(term) for term in replace_from])
+                if replace_from is not None
+                else None
+            ),
+        ),
+        records,
     )
 
 
@@ -362,22 +386,30 @@ async def refresh_jw_profiles(session: RequestSession, store: SQLiteModelStore):
     now = datetime.now(UTC)
     terms = await fetch_jw_semesters(session)
     for table in (COURSES, LESSONS):
-        store.conn.execute(
-            f"CREATE TABLE IF NOT EXISTS {table}(id INTEGER PRIMARY KEY, "
-            "code TEXT NOT NULL, courseId INTEGER, "
-            "payload_json TEXT NOT NULL, semester_id TEXT NOT NULL, "
-            "fetch_id INTEGER NOT NULL REFERENCES upstream_fetches(id) "
-            "ON DELETE CASCADE)"
+        store.register_table(
+            table,
+            Column("id", Integer, primary_key=True, nullable=True),
+            Column("code", Text, nullable=False),
+            Column("courseId", Integer),
+            Column("payload_json", Text, nullable=False),
+            Column("semester_id", Text, nullable=False),
+            Column(
+                "fetch_id",
+                Integer,
+                ForeignKey("upstream_fetches.id", ondelete="CASCADE"),
+                nullable=False,
+            ),
         )
+    metadata = store.table("metadata")
     failures = []
     oldest_first = terms[::-1]
     semester_ids = [semester_id for semester_id, _ in oldest_first]
     for index, (semester_id, name) in enumerate(oldest_first):
         key = f"jw_catalog_semester_{semester_id}"
-        saved = store.conn.execute(
-            "SELECT value FROM metadata WHERE key=?", (key,)
-        ).fetchone()
-        previous = json.loads(saved[0]) if saved else {}
+        saved = store.session.scalar(
+            select(metadata.c.value).where(metadata.c.key == key)
+        )
+        previous = json.loads(saved) if saved is not None else {}
         timestamp = previous.get("fetched_at")
         if timestamp and (
             timestamp[:10] == now.date().isoformat()
@@ -414,16 +446,9 @@ async def refresh_jw_profiles(session: RequestSession, store: SQLiteModelStore):
                 "JW %s retained previous data: %s", name, type(error).__name__
             )
             continue
-        with store.conn:
+        with store.transaction():
             # A failed page leaves this semester's previous snapshot untouched.
-            ids = [
-                r[0]
-                for r in store.conn.execute(
-                    "SELECT id FROM upstream_fetches WHERE source=? AND context=?",
-                    (LESSONS, f"semester_id={semester_id}"),
-                )
-            ]
-            store.delete_fetches(ids)
+            store.delete_source_fetches(LESSONS, context=f"semester_id={semester_id}")
             fetch_id = store.record_fetch(
                 source=LESSONS,
                 method="GET",
@@ -448,7 +473,7 @@ async def refresh_jw_profiles(session: RequestSession, store: SQLiteModelStore):
                 }
             )
         LOGGER.info("JW %s: %s lessons, %s courses", name, len(rows), len(courses))
-    with store.conn:
+    with store.transaction():
         store.put_metadata(
             {
                 "jw_catalog_updated_at": now.isoformat(),

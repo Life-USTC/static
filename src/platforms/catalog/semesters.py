@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from json import JSONDecodeError
 
 import httpx
+from sqlalchemy import and_, delete, func, or_, select
 
 from src.batch import fetch_in_batches
 from src.guesses import SQLiteGuessStore
@@ -118,45 +119,39 @@ def _course_ids_by_code_from_response(
 
 
 def _stored_course_ids_by_code(store: SQLiteModelStore) -> dict[str, int]:
-    invalid_lesson = store.conn.execute(
-        f"""
-        SELECT lesson.store_id, lesson.id, COUNT(course.store_id)
-        FROM {CATALOG_LESSON_TABLE} AS lesson
-        LEFT JOIN {CATALOG_COURSE_TABLE} AS course
-          ON course.parent_store_id = lesson.store_id
-        GROUP BY lesson.store_id, lesson.id
-        HAVING lesson.id IS NULL OR lesson.id <= 0 OR COUNT(course.store_id) != 1
-        LIMIT 1
-        """
-    ).fetchone()
+    lessons = store.table(CATALOG_LESSON_TABLE)
+    courses = store.table(CATALOG_COURSE_TABLE)
+    course_count = func.count(courses.c.store_id)
+    invalid_lesson = store.session.execute(
+        select(lessons.c.store_id, lessons.c.id, course_count)
+        .outerjoin(courses, courses.c.parent_store_id == lessons.c.store_id)
+        .group_by(lessons.c.store_id, lessons.c.id)
+        .having(or_(lessons.c.id.is_(None), lessons.c.id <= 0, course_count != 1))
+        .limit(1)
+    ).first()
     if invalid_lesson is not None:
-        store_id, lesson_id, course_count = invalid_lesson
+        store_id, lesson_id, count = invalid_lesson
         raise ValueError(
             "Stored catalog lesson "
-            f"{lesson_id!r} (store_id={store_id}) has {course_count} courses"
+            f"{lesson_id!r} (store_id={store_id}) has {count} courses"
         )
 
-    duplicate_lesson = store.conn.execute(
-        f"""
-        SELECT id, COUNT(*)
-        FROM {CATALOG_LESSON_TABLE}
-        GROUP BY id
-        HAVING COUNT(*) != 1
-        LIMIT 1
-        """
-    ).fetchone()
+    duplicates = func.count()
+    duplicate_lesson = store.session.execute(
+        select(lessons.c.id, duplicates)
+        .group_by(lessons.c.id)
+        .having(duplicates != 1)
+        .limit(1)
+    ).first()
     if duplicate_lesson is not None:
         lesson_id, count = duplicate_lesson
         raise ValueError(f"Stored catalog lesson id {lesson_id} occurs {count} times")
 
-    rows = store.conn.execute(
-        f"""
-        SELECT course.id, course.code, course.cn
-        FROM {CATALOG_LESSON_TABLE} AS lesson
-        JOIN {CATALOG_COURSE_TABLE} AS course
-          ON course.parent_store_id = lesson.store_id
-        """
-    ).fetchall()
+    rows = store.session.execute(
+        select(courses.c.id, courses.c.code, courses.c.cn)
+        .select_from(lessons)
+        .join(courses, courses.c.parent_store_id == lessons.c.store_id)
+    )
     course_ids_by_code: dict[str, int] = {}
     course_codes_by_id: dict[int, str] = {}
     for course_id, raw_code, raw_cn in rows:
@@ -271,12 +266,11 @@ def _semester_cache_is_fresh(
     *,
     sources: set[str],
 ) -> bool:
-    fetches = store.conn.execute(
-        """
-        SELECT source, context, fetched_at FROM upstream_fetches
-        WHERE source IN ('catalog_teach_lesson_list_for_teach',
-                         'catalog_teach_exam_list', 'jw_ws_schedule_table_datum')
-        """
+    origins = store.table("upstream_fetches")
+    fetches = store.session.execute(
+        select(origins.c.source, origins.c.context, origins.c.fetched_at).where(
+            origins.c.source.in_((CATALOG_LESSONS, CATALOG_EXAMS, JW_SCHEDULES))
+        )
     )
     timestamps = []
     for source, context, fetched_at in fetches:
@@ -323,29 +317,42 @@ def _catalog_lesson_chunk_count(
 ) -> int | None:
     if not store.has_table(CATALOG_LESSONS):
         return None
-    row = store.conn.execute(
-        f"SELECT (SELECT COUNT(*) FROM {CATALOG_LESSONS} WHERE fetch_id = fetch.id) "
-        "FROM upstream_fetches fetch WHERE source = ? AND ok = 1 AND context = ? "
-        "ORDER BY id DESC LIMIT 1",
-        (CATALOG_LESSONS, f"semester_id={semester_id}"),
-    ).fetchone()
-    if row is None:
+    lessons = store.table(CATALOG_LESSONS)
+    fetches = store.table("upstream_fetches")
+    count = (
+        select(func.count())
+        .where(lessons.c.fetch_id == fetches.c.id)
+        .correlate(fetches)
+    )
+    lesson_count = store.session.scalar(
+        select(count.scalar_subquery())
+        .select_from(fetches)
+        .where(
+            fetches.c.source == CATALOG_LESSONS,
+            fetches.c.ok == 1,
+            fetches.c.context == f"semester_id={semester_id}",
+        )
+        .order_by(fetches.c.id.desc())
+        .limit(1)
+    )
+    if lesson_count is None:
         return None
-    lesson_count = row[0]
     return (int(lesson_count) + JW_SCHEDULE_CHUNK_SIZE - 1) // JW_SCHEDULE_CHUNK_SIZE
 
 
 def _expected_jw_schedule_chunk_count(
     store: SQLiteModelStore, semester_id: str
 ) -> int | None:
-    row = store.conn.execute(
-        "SELECT value FROM metadata WHERE key = ?",
-        (_jw_schedule_expected_chunk_count_key(semester_id),),
-    ).fetchone()
+    metadata = store.table("metadata")
+    value = store.session.scalar(
+        select(metadata.c.value).where(
+            metadata.c.key == _jw_schedule_expected_chunk_count_key(semester_id)
+        )
+    )
     recorded_count = None
-    if row is not None:
+    if value is not None:
         try:
-            recorded_count = int(row[0])
+            recorded_count = int(value)
         except ValueError:
             return None
         if recorded_count < 0:
@@ -374,11 +381,9 @@ def _has_cached_jw_schedule(store: SQLiteModelStore, semester_id: str) -> bool:
         return False
 
     successful_chunks: set[int] = set()
-    fetches = store.conn.execute(
-        """
-        SELECT ok, context FROM upstream_fetches
-        WHERE source = 'jw_ws_schedule_table_datum'
-        """
+    origins = store.table("upstream_fetches")
+    fetches = store.session.execute(
+        select(origins.c.ok, origins.c.context).where(origins.c.source == JW_SCHEDULES)
     )
     for ok, context in fetches:
         values = _fetch_context_values(context)
@@ -400,40 +405,40 @@ def _has_cached_jw_schedule(store: SQLiteModelStore, semester_id: str) -> bool:
 def _has_cached_source_semester(
     store: SQLiteModelStore, *, source: str, semester_id: str
 ) -> bool:
-    return store.conn.execute(
-        """
-            SELECT COUNT(*), MIN(ok) FROM upstream_fetches
-            WHERE source = ?
-              AND context = ?
-            """,
-        (source, f"semester_id={semester_id}"),
-    ).fetchone() == (1, 1)
+    fetches = store.table("upstream_fetches")
+    count, ok = store.session.execute(
+        select(func.count(), func.min(fetches.c.ok)).where(
+            fetches.c.source == source,
+            fetches.c.context == f"semester_id={semester_id}",
+        )
+    ).one()
+    return (count, ok) == (1, 1)
 
 
 def _delete_cached_semester(
     store: SQLiteModelStore, guesses: SQLiteGuessStore, semester_id: str
 ) -> None:
-    fetch_ids = [
-        row[0]
-        for row in store.conn.execute(
-            """
-            SELECT id FROM upstream_fetches
-            WHERE (
-                source = 'catalog_teach_lesson_list_for_teach'
-                AND context = ?
+    fetches = store.table("upstream_fetches")
+    context = f"semester_id={semester_id}"
+    fetch_ids = list(
+        store.session.scalars(
+            select(fetches.c.id).where(
+                or_(
+                    and_(
+                        fetches.c.source == CATALOG_LESSONS,
+                        fetches.c.context == context,
+                    ),
+                    and_(
+                        fetches.c.source == JW_SCHEDULES,
+                        or_(
+                            fetches.c.context == context,
+                            fetches.c.context.like(f"%&{context}"),
+                        ),
+                    ),
+                )
             )
-            OR (
-                source = 'jw_ws_schedule_table_datum'
-                AND (context = ? OR context LIKE ?)
-            )
-            """,
-            (
-                f"semester_id={semester_id}",
-                f"semester_id={semester_id}",
-                f"%&semester_id={semester_id}",
-            ),
         )
-    ]
+    )
     store.delete_fetches(fetch_ids)
     guesses.delete_semester(semester_id)
 
@@ -652,9 +657,11 @@ def _record_unavailable_curriculum(
     }:
         raise error
     _delete_cached_semester(store, guesses, semester_id)
-    store.conn.execute(
-        "DELETE FROM metadata WHERE key = ?",
-        (_jw_schedule_expected_chunk_count_key(semester_id),),
+    metadata = store.table("metadata")
+    store.session.execute(
+        delete(metadata).where(
+            metadata.c.key == _jw_schedule_expected_chunk_count_key(semester_id)
+        )
     )
     is_catalog = source == "catalog_teach_lesson_list_for_teach"
     store.record_fetch(
@@ -907,12 +914,14 @@ async def make_curriculum(
             complete_ids = _cached_fresh_lesson_semester_ids(
                 store, selected_semesters, now_timestamp=time.time()
             )
+            fetches = store.table("upstream_fetches")
             unavailable_ids = {
                 _fetch_context_values(context)["semester_id"]
-                for (context,) in store.conn.execute(
-                    "SELECT context FROM upstream_fetches WHERE ok = 0 "
-                    "AND source IN ('catalog_teach_lesson_list_for_teach', "
-                    "'jw_ws_schedule_table_datum')"
+                for context in store.session.scalars(
+                    select(fetches.c.context).where(
+                        fetches.c.ok == 0,
+                        fetches.c.source.in_((CATALOG_LESSONS, JW_SCHEDULES)),
+                    )
                 )
             }
             if (
@@ -941,9 +950,10 @@ async def make_curriculum(
             }
             exam_failed_ids = {
                 _fetch_context_values(context)["semester_id"]
-                for (context,) in store.conn.execute(
-                    "SELECT context FROM upstream_fetches "
-                    "WHERE source = 'catalog_teach_exam_list' AND ok = 0"
+                for context in store.session.scalars(
+                    select(fetches.c.context).where(
+                        fetches.c.source == CATALOG_EXAMS, fetches.c.ok == 0
+                    )
                 )
             }
             if (
@@ -995,8 +1005,8 @@ async def make_curriculum(
             )
             store.put_metadata({"generated_at": datetime.now(UTC).isoformat()})
     except BaseException:
-        store.conn.rollback()
-        guesses.conn.rollback()
+        store.session.rollback()
+        guesses.rollback()
         raise
     finally:
         store.close()

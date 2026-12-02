@@ -3,16 +3,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sqlite3
 import sys
-from contextlib import closing
 from pathlib import Path
 from typing import cast
 
+from sqlalchemy import Connection, MetaData, Table, func, inspect, literal, select
+from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
+
 if __package__:
     from tools.snapshot_health import build_health
+    from tools.sqlite_file import snapshot_connection
 else:
-    from snapshot_health import build_health
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.snapshot_health import build_health
+    from tools.sqlite_file import snapshot_connection
 
 EXPECTED_SCHEMA_COUNT = 11
 OBSERVED_SCHEMA_COUNT = 5
@@ -127,23 +131,36 @@ def _verify_builder_outputs(
     # A failed refresh can reuse a complete cache, but the first publication
     # must never ship a legacy-only snapshot as the enriched artifact.
     try:
-        with closing(sqlite3.connect(f"{snapshot.as_uri()}?mode=ro", uri=True)) as db:
+        with snapshot_connection(snapshot, read_only=True) as db:
+            schema = MetaData()
             for suffixes in CATALOG_OUTPUTS.values():
                 for suffix in suffixes:
-                    table = f"catalog_teach_{suffix}"
-                    if not db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    table = Table(f"catalog_teach_{suffix}", schema, autoload_with=db)
+                    if (
+                        db.execute(
+                            select(literal(1)).select_from(table).limit(1)
+                        ).first()
+                        is None
+                    ):
                         raise BuildVerificationError(
-                            f"Empty school catalog table: {table}"
+                            f"Empty school catalog table: {table.name}"
                         )
             _verify_section_counts(db)
-    except (sqlite3.Error, ValueError, TypeError, KeyError) as error:
+    except NoSuchTableError as error:
+        raise BuildVerificationError(
+            f"Unreadable school catalog: no such table: {error}"
+        ) from error
+    except (SQLAlchemyError, ValueError, TypeError, KeyError) as error:
         raise BuildVerificationError(f"Unreadable school catalog: {error}") from error
 
 
-def _verify_section_counts(db: sqlite3.Connection) -> None:
+def _verify_section_counts(db: Connection) -> None:
+    schema = MetaData()
+    metadata = Table("metadata", schema, autoload_with=db)
     terms = db.execute(
-        "SELECT key, value FROM metadata "
-        "WHERE key GLOB 'catalog_semester_details_[0-9]*'"
+        select(metadata.c.key, metadata.c.value).where(
+            metadata.c.key.op("GLOB")("catalog_semester_details_[0-9]*")
+        )
     )
     declared = {
         key.rsplit("_", 1)[1]: json.loads(value)["lesson_profile_rows"]
@@ -152,16 +169,17 @@ def _verify_section_counts(db: sqlite3.Connection) -> None:
     if not declared:
         raise BuildVerificationError("Missing section coverage")
     actual = {}
-    if db.execute(
-        "SELECT 1 FROM pragma_table_info('catalog_teach_lesson_infos') "
-        "WHERE name='semester_id'"
-    ).fetchone():
-        actual = dict(
-            db.execute(
-                "SELECT semester_id, count(*) FROM catalog_teach_lesson_infos "
-                "GROUP BY semester_id"
+    table_name = "catalog_teach_lesson_infos"
+    if inspect(db).has_table(table_name):
+        lessons = Table(table_name, schema, autoload_with=db)
+        if "semester_id" in lessons.c:
+            actual = dict(
+                db.execute(
+                    select(lessons.c.semester_id, func.count()).group_by(
+                        lessons.c.semester_id
+                    )
+                ).all()
             )
-        )
     if actual != {term: count for term, count in declared.items() if count}:
         raise BuildVerificationError(
             "Section counts differ from declared semester coverage"

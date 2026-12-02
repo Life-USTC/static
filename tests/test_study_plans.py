@@ -2,7 +2,9 @@ import json
 import unittest
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 
+from src.http import RequestSession
 from src.platforms.catalog.plans import (
     COURSE_MODULE_TABLE,
     COURSE_MODULE_URL,
@@ -32,6 +34,7 @@ class StudyPlansTest(unittest.IsolatedAsyncioTestCase):
         self.store = SQLiteModelStore(":memory:")
         self.addCleanup(self.store.close)
         self.calls = Counter()
+        self.session = Mock(spec=RequestSession, get_json=self.get_json)
         self.routes = {
             PROGRAM_TREE_URL: tree(1, 2),
             f"{PROGRAM_INFO_URL}/1": {
@@ -50,7 +53,7 @@ class StudyPlansTest(unittest.IsolatedAsyncioTestCase):
         return self.store.conn.execute(sql).fetchall()
 
     async def test_reference_graph_and_fresh_reuse(self):
-        await refresh_study_plans(self, self.store)
+        await refresh_study_plans(self.session, self.store)
         self.assertEqual(self.calls, Counter(self.routes.keys()))
         self.assertEqual(
             self.read(
@@ -69,12 +72,12 @@ class StudyPlansTest(unittest.IsolatedAsyncioTestCase):
         raw = self.read(sql)
         self.assertEqual(json.loads(raw[0][1]), self.routes[f"{PROGRAM_INFO_URL}/1"])
         self.calls.clear()
-        await refresh_study_plans(self, self.store)
+        await refresh_study_plans(self.session, self.store)
         self.assertEqual(self.calls, {PROGRAM_TREE_URL: 1})
         self.assertEqual(self.read(sql), raw)
 
     async def test_failed_projection_and_stale_refresh(self):
-        await refresh_study_plans(self, self.store)
+        await refresh_study_plans(self.session, self.store)
         expired = (datetime.now(UTC) - timedelta(days=15)).isoformat()
         self.store.conn.execute(
             "UPDATE upstream_fetches SET fetched_at=? WHERE source=?",
@@ -85,12 +88,12 @@ class StudyPlansTest(unittest.IsolatedAsyncioTestCase):
         self.routes[PROGRAM_TREE_URL] = tree(1, grade="2026")
         self.routes[f"{COURSE_MODULE_URL}/100"] = node(100, code=True)
         with self.assertRaisesRegex(ValueError, "course.code must be text"):
-            await refresh_study_plans(self, self.store)
+            await refresh_study_plans(self.session, self.store)
         self.assertEqual(list(dump()), before)
 
         self.routes[f"{COURSE_MODULE_URL}/100"] = node(100, code="MATH1006")
         self.calls.clear()
-        await refresh_study_plans(self, self.store)
+        await refresh_study_plans(self.session, self.store)
         expected = {PROGRAM_TREE_URL: 2, f"{PROGRAM_INFO_URL}/1": 1}
         expected[f"{COURSE_MODULE_URL}/100"] = 1
         self.assertEqual(self.calls, expected)

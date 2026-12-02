@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+
+from sqlalchemy import REAL, Index, Integer, Text, delete, insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from .models.api.catalog_api_teach_lesson_list_for_teach import (
     TeachLessonListResponse,
@@ -11,7 +14,41 @@ from .models.api.catalog_api_teach_lesson_list_for_teach import (
 from .models.api.jw_ws_schedule_table_datum import (
     JwWsScheduleTableDatumResponse,
 )
+from .sqlite_backend import open_engine
 from .sqlite_store import GUESSES_FILENAME, SCHEMA_VERSION
+
+
+class _GuessBase(DeclarativeBase):
+    pass
+
+
+class _GuessMetadata(_GuessBase):
+    __tablename__ = "metadata"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True, nullable=True)
+    value: Mapped[str] = mapped_column(Text)
+
+
+class _TeacherSectionGuess(_GuessBase):
+    __tablename__ = "teacher_section_guesses"
+    __table_args__ = (
+        Index("teacher_section_guesses_lesson_idx", "semester_id", "lesson_id"),
+        Index("teacher_section_guesses_teacher_idx", "teacher_name", "departmentCode"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, nullable=True)
+    semester_id: Mapped[str] = mapped_column(Text)
+    lesson_id: Mapped[int] = mapped_column(Integer)
+    lesson_code: Mapped[str | None] = mapped_column(Text)
+    teacher_name: Mapped[str] = mapped_column(Text)
+    teacher_name_en: Mapped[str | None] = mapped_column(Text)
+    department_code: Mapped[str | None] = mapped_column("departmentCode", Text)
+    teacher_id: Mapped[int | None] = mapped_column("teacherId", Integer)
+    person_id: Mapped[int | None] = mapped_column("personId", Integer)
+    match_source: Mapped[str] = mapped_column(Text)
+    confidence: Mapped[float] = mapped_column(REAL)
+    reason: Mapped[str] = mapped_column(Text)
 
 
 class SQLiteGuessStore:
@@ -21,55 +58,41 @@ class SQLiteGuessStore:
         if reset and self.path.exists():
             self.path.unlink()
 
-        self.conn = sqlite3.connect(self.path)
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS teacher_section_guesses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                semester_id TEXT NOT NULL,
-                lesson_id INTEGER NOT NULL,
-                lesson_code TEXT,
-                teacher_name TEXT NOT NULL,
-                teacher_name_en TEXT,
-                departmentCode TEXT,
-                teacherId INTEGER,
-                personId INTEGER,
-                match_source TEXT NOT NULL,
-                confidence REAL NOT NULL,
-                reason TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS teacher_section_guesses_lesson_idx
-                ON teacher_section_guesses(semester_id, lesson_id);
-            CREATE INDEX IF NOT EXISTS teacher_section_guesses_teacher_idx
-                ON teacher_section_guesses(teacher_name, departmentCode);
-            """
-        )
-        self.conn.executemany(
-            """
-            INSERT INTO metadata(key, value) VALUES(?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """,
+        self.engine = open_engine(self.path)
+        _GuessBase.metadata.create_all(self.engine)
+        for index in _GuessBase.metadata.tables[
+            _TeacherSectionGuess.__tablename__
+        ].indexes:
+            index.create(self.engine, checkfirst=True)
+        self.session = Session(self.engine)
+        statement = sqlite_insert(_GuessMetadata)
+        self.session.execute(
+            statement.on_conflict_do_update(
+                index_elements=[_GuessMetadata.key],
+                set_={"value": statement.excluded.value},
+            ),
             [
-                ("schema_version", str(SCHEMA_VERSION)),
-                ("generated_at", datetime.now(UTC).isoformat()),
-                ("filename", GUESSES_FILENAME),
+                {"key": "schema_version", "value": str(SCHEMA_VERSION)},
+                {"key": "generated_at", "value": datetime.now(UTC).isoformat()},
+                {"key": "filename", "value": GUESSES_FILENAME},
             ],
         )
 
     def close(self) -> None:
-        self.conn.commit()
-        self.conn.close()
+        try:
+            self.session.commit()
+        finally:
+            self.session.close()
+            self.engine.dispose()
+
+    def rollback(self) -> None:
+        self.session.rollback()
 
     def delete_semester(self, semester_id: str) -> None:
-        self.conn.execute(
-            "DELETE FROM teacher_section_guesses WHERE semester_id = ?",
-            (semester_id,),
+        self.session.execute(
+            delete(_TeacherSectionGuess).where(
+                _TeacherSectionGuess.semester_id == semester_id
+            )
         )
 
     def add_teacher_section_guesses(
@@ -116,36 +139,24 @@ class SQLiteGuessStore:
                     )
 
                 rows.append(
-                    (
-                        semester_id,
-                        lesson.id,
-                        lesson.code,
-                        assignment.cn,
-                        assignment.en,
-                        assignment.departmentCode,
-                        teacher_id,
-                        person_id,
-                        match_source,
-                        confidence,
-                        reason,
-                    )
+                    {
+                        "semester_id": semester_id,
+                        "lesson_id": lesson.id,
+                        "lesson_code": lesson.code,
+                        "teacher_name": assignment.cn,
+                        "teacher_name_en": assignment.en,
+                        "department_code": assignment.departmentCode,
+                        "teacher_id": teacher_id,
+                        "person_id": person_id,
+                        "match_source": match_source,
+                        "confidence": confidence,
+                        "reason": reason,
+                    }
                 )
 
-        self.conn.executemany(
-            """
-            INSERT INTO teacher_section_guesses(
-                semester_id,
-                lesson_id,
-                lesson_code,
-                teacher_name,
-                teacher_name_en,
-                departmentCode,
-                teacherId,
-                personId,
-                match_source,
-                confidence,
-                reason
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            rows,
-        )
+        if rows:
+            self.session.execute(
+                insert(_TeacherSectionGuess),
+                rows,
+                execution_options={"render_nulls": True},
+            )

@@ -12,6 +12,7 @@ from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import httpx
+from sqlalchemy import Index, func, literal, null, select
 
 from src.batch import fetch_in_batches
 from src.http import RequestSession
@@ -52,8 +53,8 @@ SOURCES = {
     CATALOG_LESSON_INFOS: (TeachLessonInfosResponse, "POST", LESSON_INFOS_URL),
 }
 PROFILE_INDEXES = {
-    "catalog_lesson_infos_semester_code": "UNIQUE:semester_id, code",
-    "catalog_lesson_infos_course_semester": ":courseId, semester_id",
+    "catalog_lesson_infos_semester_code": (True, ("semester_id", "code")),
+    "catalog_lesson_infos_course_semester": (False, ("courseId", "semester_id")),
 }
 
 
@@ -87,40 +88,56 @@ def _index(rows):
     return result
 
 
-def _stored_indexes(store, source):
-    db = store.conn
-    columns = {row[1] for row in db.execute(f"PRAGMA table_info({source})")}
-    if "semester_id" not in columns:
+def _stored_indexes(store: SQLiteModelStore, source: str):
+    if not store.has_table(source):
         return {}, set()
-    parent = source + "_course"
-    has_course = bool(db.execute(f"PRAGMA table_info({parent})").fetchone())
-    join = (
-        f"LEFT JOIN {parent} c ON c.parent_store_id = l.store_id" if has_course else ""
-    )
-    course = "c.id" if has_course else "NULL"
+    lessons = store.table(source)
+    if "semester_id" not in lessons.c:
+        return {}, set()
+    course_name = source + "_course"
+    lesson_columns = (lessons.c.semester_id, lessons.c.code, lessons.c.id)
+    if store.has_table(course_name):
+        courses = store.table(course_name)
+        rows = select(*lesson_columns, courses.c.id).outerjoin(
+            courses, courses.c.parent_store_id == lessons.c.store_id
+        )
+    else:
+        rows = select(*lesson_columns, null())
+
+    db = store.session
     grouped = defaultdict(list)
-    for term, code, lesson, course_id in db.execute(
-        f"SELECT l.semester_id, l.code, l.id, {course} FROM {source} l {join}"
-    ):
+    for term, code, lesson, course_id in db.execute(rows):
         if term:
             grouped[int(term)].append((code, lesson, course_id))
     indexes = {term: _index(rows) for term, rows in grouped.items()}
     if source != CATALOG_LESSONS:
         return indexes, set()
 
-    receipts = db.execute(
-        f"""
-        WITH receipts AS (
-            SELECT id, context, method, url, ok FROM upstream_fetches
-            WHERE source = ? GROUP BY context HAVING COUNT(*) = 1
+    fetches = store.table("upstream_fetches")
+    origins = (
+        select(
+            fetches.c.id,
+            fetches.c.context,
+            fetches.c.method,
+            fetches.c.url,
+            fetches.c.ok,
         )
-        SELECT l.semester_id, COUNT(*)
-        FROM {source} l JOIN receipts f ON f.id = l.fetch_id
-        WHERE f.context = 'semester_id=' || l.semester_id
-          AND f.url = ? || '/' || l.semester_id AND f.method = 'GET' AND f.ok = 1
-        GROUP BY l.semester_id HAVING COUNT(DISTINCT f.id) = 1
-        """,
-        (source, LESSON_LIST_URL),
+        .where(fetches.c.source == source)
+        .group_by(fetches.c.context)
+        .having(func.count() == 1)
+        .cte("receipts")
+    )
+    receipts = db.execute(
+        select(lessons.c.semester_id, func.count())
+        .join(origins, origins.c.id == lessons.c.fetch_id)
+        .where(
+            origins.c.context == literal("semester_id=") + lessons.c.semester_id,
+            origins.c.url == literal(f"{LESSON_LIST_URL}/") + lessons.c.semester_id,
+            origins.c.method == "GET",
+            origins.c.ok == 1,
+        )
+        .group_by(lessons.c.semester_id)
+        .having(func.count(origins.c.id.distinct()) == 1)
     )
     verified = set()
     for semester, count in receipts:
@@ -139,10 +156,12 @@ def _replace(store, source, response, term=None):
     model, method, url = SOURCES[source]
     context = {"semester_id": str(term)} if term is not None else None
     context_key = f"semester_id={term}" if context else None
-    rows = store.conn.execute(
-        "SELECT id, ok FROM upstream_fetches WHERE source = ? AND context IS ?",
-        (source, context_key),
-    ).fetchall()
+    fetches = store.table("upstream_fetches")
+    rows = store.session.execute(
+        select(fetches.c.id, fetches.c.ok).where(
+            fetches.c.source == source, fetches.c.context.is_(context_key)
+        ),
+    ).all()
     if (
         response is None
         and source == CATALOG_PUBLIC_LESSONS
@@ -305,10 +324,11 @@ async def _refresh_term(
     session, store, term, cached, now, *, explicit, public_cached, curriculum
 ):
     key = f"catalog_semester_details_{term.id}"
-    row = store.conn.execute(
-        "SELECT value FROM metadata WHERE key = ?", (key,)
-    ).fetchone()
-    previous = json.loads(row[0]) if row else {}
+    metadata_table = store.table("metadata")
+    value = store.session.scalar(
+        select(metadata_table.c.value).where(metadata_table.c.key == key)
+    )
+    previous = json.loads(value) if value is not None else {}
     metadata = dict(previous)
     if curriculum is not None:
         metadata["curriculum_signature"] = curriculum
@@ -357,7 +377,7 @@ async def _refresh_term(
         and (previous.get("lesson_index_source") != "curriculum" or use_archive)
     ):
         if metadata != previous:
-            with store.conn:
+            with store.transaction():
                 store.put_metadata({key: json.dumps(metadata, ensure_ascii=False)})
         return True
 
@@ -410,18 +430,17 @@ async def _refresh_term(
             refreshed_at=now.isoformat(),
         )
 
-    with store.conn:
+    with store.transaction():
         if not archive_confirmed:
             _replace(store, CATALOG_PUBLIC_LESSONS, public, term.id)
         if not reused:
             _replace(store, CATALOG_LESSON_INFOS, profiles, term.id)
             if profiles is not None:
-                for name, definition in PROFILE_INDEXES.items():
-                    unique, fields = definition.split(":")
-                    store.conn.execute(
-                        f"CREATE {unique} INDEX IF NOT EXISTS {name} "
-                        f"ON {CATALOG_LESSON_INFOS}({fields})"
-                    )
+                table = store.table(CATALOG_LESSON_INFOS)
+                for name, (unique, fields) in PROFILE_INDEXES.items():
+                    Index(
+                        name, *(table.c[field] for field in fields), unique=unique
+                    ).create(store.session.connection(), checkfirst=True)
         store.put_metadata({key: json.dumps(metadata, ensure_ascii=False)})
     return not explicit or (
         public is not None and not metadata["lesson_infos_unavailable"]
@@ -450,15 +469,18 @@ async def refresh_catalog_semester_details(
             terms[term.id] = term
     if not response.root:
         raise ValueError("Public semester index was empty")
-    with store.conn:
+    with store.transaction():
         _replace(store, CATALOG_PUBLIC_SEMESTERS, response)
     curriculum, verified = _stored_indexes(store, CATALOG_LESSONS)
     public, _ = _stored_indexes(store, CATALOG_PUBLIC_LESSONS)
     cached = {**curriculum, **public}
+    metadata_table = store.table("metadata")
     metadata = dict(
-        store.conn.execute(
-            "SELECT key, value FROM metadata WHERE key GLOB 'curriculum_*'"
-        )
+        store.session.execute(
+            select(metadata_table.c.key, metadata_table.c.value).where(
+                metadata_table.c.key.op("GLOB")("curriculum_*")
+            )
+        ).all()
     )
     covered = set(metadata.get("curriculum_successful_semester_ids", "").split(","))
     covered -= set(metadata.get("curriculum_unavailable_semester_ids", "").split(","))

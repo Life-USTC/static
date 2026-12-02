@@ -1,7 +1,14 @@
 import json
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
+from src.http import RequestSession
 from src.platforms.jw import (
     COURSES,
     LESSONS,
@@ -12,6 +19,91 @@ from src.sqlite_store import SQLiteModelStore
 
 
 class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_mock_jw_response_is_persisted_to_sqlite(self):
+        paths = []
+        requested_pages = []
+        course_select = "/for-std/course-select"
+        index = "/for-std/lesson-search/index/123"
+        search = "/for-std/lesson-search/semester/461/search/123"
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.host, "jw.ustc.edu.cn")
+            self.assertEqual(request.method, "GET")
+            path = request.url.path
+            paths.append(path)
+            if path == course_select:
+                return httpx.Response(302, headers={"Location": course_select + "/123"})
+            if path == course_select + "/123":
+                return httpx.Response(200)
+            if path == index:
+                return httpx.Response(
+                    200,
+                    text='<select id="semester"><option value="461">'
+                    "2026年秋季学期</option></select>",
+                )
+            self.assertEqual(path, search)
+            self.assertEqual(
+                request.headers["referer"], "https://jw.ustc.edu.cn" + index
+            )
+            paging = request.url.params["queryPage__"]
+            requested_pages.append(paging)
+            self.assertIn(paging, {"1,200", "2,200"})
+            page = int(paging.split(",")[0])
+            first, last = (1, 200) if page == 1 else (201, 201)
+            rows = [
+                {
+                    "id": lesson_id,
+                    "code": f"JW.{lesson_id}",
+                    "course": {"id": 11, "code": "JW", "nameZh": "测试课程"},
+                    "semester": {"id": 461, "endDate": "2099-01-01"},
+                }
+                for lesson_id in range(first, last + 1)
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "data": rows,
+                    "_page_": {
+                        "currentPage": page,
+                        "rowsInPage": len(rows),
+                        "rowsPerPage": 200,
+                        "totalRows": 201,
+                        "totalPages": 2,
+                    },
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "snapshot.sqlite"
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(upstream), follow_redirects=True
+            ) as client:
+                with closing(SQLiteModelStore(snapshot)) as store:
+                    await refresh_jw_profiles(
+                        RequestSession(client=client, page=None), store
+                    )
+            with closing(sqlite3.connect(snapshot)) as published:
+                self.assertEqual(
+                    published.execute(
+                        f"SELECT id, courseId, semester_id FROM {LESSONS} ORDER BY id"
+                    ).fetchall(),
+                    [(lesson_id, 11, "461") for lesson_id in range(1, 202)],
+                )
+                self.assertEqual(
+                    published.execute(
+                        "SELECT id, json_extract(payload_json, '$.name.cn') "
+                        f"FROM {COURSES}"
+                    ).fetchall(),
+                    [(11, "测试课程")],
+                )
+                self.assertEqual(
+                    published.execute("PRAGMA foreign_key_check").fetchall(), []
+                )
+        self.assertEqual(
+            paths, [course_select, course_select + "/123", index, search, search]
+        )
+        self.assertEqual(requested_pages, ["1,200", "2,200"])
+
     async def test_historical_refresh_keeps_the_newer_course_profile(self):
         store = SQLiteModelStore(":memory:")
         self.addCleanup(store.close)

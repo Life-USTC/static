@@ -1,15 +1,42 @@
 from __future__ import annotations
 
-import sqlite3
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import NoneType, UnionType
-from typing import TypeIs, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeIs, Union, cast, get_args, get_origin
 
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from pydantic import BaseModel, RootModel
+from sqlalchemy import (
+    REAL,
+    Column,
+    Float,
+    ForeignKey,
+    Integer,
+    MetaData,
+    Numeric,
+    Table,
+    Text,
+    delete,
+    event,
+    func,
+    inspect,
+    select,
+)
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.orm import Session, registry
+from sqlalchemy.types import TypeEngine, UserDefinedType
 
 from .models.api.base import UpstreamSnapshotModel
+from .sqlite_backend import begin_sqlite_transaction, open_engine, sqlite_driver
+
+if TYPE_CHECKING:
+    import sqlite3
 
 SCHEMA_VERSION = 6
 SNAPSHOT_FILENAME = "life-ustc-static.sqlite"
@@ -20,36 +47,43 @@ JsonScalar = str | int | float | bool | None
 JsonValue = Mapping[str, object] | list[object] | JsonScalar
 
 
-def _insert_id(cursor: sqlite3.Cursor) -> int:
-    if cursor.lastrowid is None:
-        raise RuntimeError("SQLite insert did not return a row ID")
-    return cursor.lastrowid
+class SQLiteNumeric(UserDefinedType[int | float]):
+    """Keep SQLite's numeric affinity, including exact integer binding."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **_kwargs: Any) -> str:
+        return "NUMERIC"
 
 
-def _quote_identifier(value: str) -> str:
-    return '"' + value.replace('"', '""') + '"'
+@dataclass(frozen=True, slots=True)
+class ColumnSpec:
+    type_: type[TypeEngine[Any]]
+    nullable: bool = True
+
+    def column(self, name: str) -> Column[Any]:
+        return Column(name, self.type_(), nullable=self.nullable)
 
 
-def _column_type(annotation: object) -> str:
+INT = ColumnSpec(Integer)
+REQUIRED_INT = ColumnSpec(Integer, nullable=False)
+TEXT = ColumnSpec(Text)
+REQUIRED_TEXT = ColumnSpec(Text, nullable=False)
+NUMERIC = ColumnSpec(SQLiteNumeric)
+REAL_NUMBER = ColumnSpec(REAL)
+
+
+def _column_type(annotation: object) -> ColumnSpec:
     annotation = _unwrap_optional(annotation)
-    if annotation is bool:
-        return "INTEGER"
-    if annotation is int:
-        return "INTEGER"
+    if annotation is bool or annotation is int:
+        return INT
     if annotation is float:
-        return "REAL"
+        return REAL_NUMBER
     if get_origin(annotation) in {UnionType, Union} and set(get_args(annotation)) - {
         NoneType
     } == {int, float}:
-        return "NUMERIC"
-    if annotation is str:
-        return "TEXT"
-    return "TEXT"
-
-
-def _is_scalar_annotation(annotation: object) -> bool:
-    annotation = _unwrap_optional(annotation)
-    return annotation in {str, int, float, bool}
+        return NUMERIC
+    return TEXT
 
 
 def _unwrap_optional(annotation: object) -> object:
@@ -85,16 +119,12 @@ def _scalar_value(value: object) -> object:
     return value
 
 
-def _json_column_type(value: object) -> str:
-    if value is None:
-        return "TEXT"
-    if isinstance(value, bool):
-        return "INTEGER"
+def _json_column_type(value: object) -> ColumnSpec:
     if isinstance(value, int):
-        return "INTEGER"
+        return INT
     if isinstance(value, float):
-        return "REAL"
-    return "TEXT"
+        return REAL_NUMBER
+    return TEXT
 
 
 class SQLiteModelStore:
@@ -106,90 +136,161 @@ class SQLiteModelStore:
             if reset and self.path.exists():
                 self.path.unlink()
 
-        self.conn = sqlite3.connect(self.path)
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.execute("PRAGMA journal_mode = DELETE")
-        self.conn.execute("PRAGMA synchronous = FULL")
-        self._known_columns: dict[str, set[str]] = {}
+        self.engine = open_engine(self.path)
+        self.session = Session(self.engine, expire_on_commit=False)
+        self._uses_raw_fixtures = False
+        self._clear_schema()
+        event.listen(self.session, "after_soft_rollback", self._after_rollback)
         self._create_base_schema()
 
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """Independent SQLite fixture assertions can share this transaction."""
+        self._uses_raw_fixtures = True
+        return sqlite_driver(self.session.connection())
+
+    def _clear_schema(self) -> None:
+        self._registry = registry(metadata=MetaData())
+        self._models: dict[str, type[Any]] = {}
+        self._names: set[str] | None = None
+        self._fetch_tables: set[str] | None = None
+
+    def _after_rollback(self, _session: Session, _transaction: object) -> None:
+        # A rolled-back ALTER or CREATE may have changed the reflected schema.
+        self._clear_schema()
+
     def close(self) -> None:
-        self.conn.commit()
-        self.conn.close()
+        try:
+            self.session.commit()
+        finally:
+            self.session.close()
+            self._registry.dispose()
+            self.engine.dispose()
+
+    @contextmanager
+    def transaction(self) -> Generator[None]:
+        try:
+            yield
+            self.session.commit()
+        except BaseException:
+            self.session.rollback()
+            raise
+
+    @contextmanager
+    def savepoint(self) -> Generator[None]:
+        begin_sqlite_transaction(self.session.connection())
+        with self.session.begin_nested():
+            yield
+
+    def _table_names(self) -> set[str]:
+        if self._names is None or self._uses_raw_fixtures:
+            self._names = set(inspect(self.session.connection()).get_table_names())
+        return self._names
+
+    def table(self, name: str) -> Table:
+        table = self._registry.metadata.tables.get(name)
+        if table is None:
+            table = Table(
+                name,
+                self._registry.metadata,
+                autoload_with=self.session.connection(),
+                resolve_fks=False,
+            )
+            # Reflected NUMERIC columns keep the legacy driver binding behavior.
+            for column in table.c:
+                if isinstance(column.type, Numeric) and not isinstance(
+                    column.type, Float
+                ):
+                    column.type = SQLiteNumeric()
+            self._map_table(table)
+        return table
+
+    def _map_table(self, table: Table) -> None:
+        if len(table.primary_key):
+            model = type(f"Row_{table.name}", (), {})
+            self._registry.map_imperatively(model, table)
+            self._models[table.name] = model
+
+    def model(self, name: str) -> type[Any]:
+        self.table(name)
+        return self._models[name]
+
+    def register_table(self, name: str, *columns: Any, **options: Any) -> Table:
+        if self.has_table(name):
+            return self.table(name)
+        table = Table(name, self._registry.metadata, *columns, **options)
+        table.create(self.session.connection())
+        self._table_names().add(name)
+        if self._fetch_tables is not None and "fetch_id" in table.c:
+            self._fetch_tables.add(name)
+        self._map_table(table)
+        return table
 
     def _create_base_schema(self) -> None:
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS upstream_fetches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source TEXT NOT NULL,
-                method TEXT NOT NULL,
-                url TEXT NOT NULL,
-                context TEXT,
-                ok INTEGER NOT NULL,
-                error TEXT,
-                fetched_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS jw_room_types (
-                id INTEGER NOT NULL,
-                semester_id TEXT NOT NULL,
-                code TEXT NOT NULL,
-                nameZh TEXT NOT NULL,
-                nameEn TEXT,
-                fetch_id INTEGER NOT NULL REFERENCES upstream_fetches(id),
-                PRIMARY KEY (id, semester_id)
-            );
-            """
+        self.register_table(
+            "metadata",
+            Column("key", Text, primary_key=True, nullable=True),
+            Column("value", Text, nullable=False),
         )
-        self.conn.executemany(
-            """
-            INSERT INTO metadata(key, value) VALUES(?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """,
-            [
-                ("schema_version", str(SCHEMA_VERSION)),
-                ("generated_at", datetime.now(UTC).isoformat()),
-            ],
+        self.register_table(
+            "upstream_fetches",
+            Column("id", Integer, primary_key=True, nullable=True),
+            Column("source", Text, nullable=False),
+            Column("method", Text, nullable=False),
+            Column("url", Text, nullable=False),
+            Column("context", Text),
+            Column("ok", Integer, nullable=False),
+            Column("error", Text),
+            Column("fetched_at", Text, nullable=False),
+            sqlite_autoincrement=True,
+        )
+        self.register_table(
+            "jw_room_types",
+            Column("id", Integer, primary_key=True, nullable=False),
+            Column("semester_id", Text, primary_key=True, nullable=False),
+            Column("code", Text, nullable=False),
+            Column("nameZh", Text, nullable=False),
+            Column("nameEn", Text),
+            Column(
+                "fetch_id", Integer, ForeignKey("upstream_fetches.id"), nullable=False
+            ),
+        )
+        self.put_metadata(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "generated_at": datetime.now(UTC).isoformat(),
+            }
         )
 
     def delete_fetches(self, fetch_ids: list[int]) -> None:
         if not fetch_ids:
             return
 
-        placeholders = ", ".join("?" for _ in fetch_ids)
         for table_name in self._tables_with_column("fetch_id"):
-            self.conn.execute(
-                f"DELETE FROM {_quote_identifier(table_name)} "
-                f"WHERE fetch_id IN ({placeholders})",
-                fetch_ids,
-            )
-        self.conn.execute(
-            f"DELETE FROM upstream_fetches WHERE id IN ({placeholders})",
-            fetch_ids,
-        )
+            table = self.table(table_name)
+            self.session.execute(delete(table).where(table.c.fetch_id.in_(fetch_ids)))
+        fetch = self.model("upstream_fetches")
+        self.session.execute(delete(fetch).where(fetch.id.in_(fetch_ids)))
 
     def has_table(self, table: str) -> bool:
-        return (
-            self.conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                (table,),
-            ).fetchone()
-            is not None
-        )
+        return table in self._table_names()
 
     def _tables_with_column(self, column_name: str) -> list[str]:
-        rows = self.conn.execute(
-            "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c "
-            "WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND c.name = ?",
-            (column_name,),
-        )
-        return [name for (name,) in rows]
+        if (
+            column_name == "fetch_id"
+            and self._fetch_tables is not None
+            and not self._uses_raw_fixtures
+        ):
+            return sorted(self._fetch_tables)
+        tables = inspect(self.session.connection()).get_multi_columns()
+        names = {
+            name
+            for (_, name), columns in tables.items()
+            if any(column["name"] == column_name for column in columns)
+        }
+        if column_name == "fetch_id":
+            self._fetch_tables = names
+        return sorted(names)
 
     def record_fetch(
         self,
@@ -201,62 +302,53 @@ class SQLiteModelStore:
         ok: bool = True,
         error: str | None = None,
     ) -> int:
-        cursor = self.conn.execute(
-            """
-            INSERT INTO upstream_fetches(
-                source,
-                method,
-                url,
-                context,
-                ok,
-                error,
-                fetched_at
-            )
-            VALUES(?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                source,
-                method,
-                url,
+        fetch = self.model("upstream_fetches")(
+            source=source,
+            method=method,
+            url=url,
+            context=(
                 "&".join(
                     f"{key}={value}" for key, value in sorted((context or {}).items())
                 )
                 if context
-                else None,
-                int(ok),
-                error,
-                datetime.now(UTC).isoformat(),
+                else None
             ),
+            ok=int(ok),
+            error=error,
+            fetched_at=datetime.now(UTC).isoformat(),
         )
-        return _insert_id(cursor)
+        self.session.add(fetch)
+        self.session.flush()
+        return int(fetch.id)
 
     def put_metadata(self, items: Mapping[str, str | int]) -> None:
-        self.conn.executemany(
-            """
-            INSERT INTO metadata(key, value) VALUES(?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """,
-            [(key, str(value)) for key, value in items.items()],
-        )
+        if items:
+            table = self.table("metadata")
+            statement = sqlite_insert(table)
+            self.session.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[table.c.key],
+                    set_={"value": statement.excluded.value},
+                ),
+                [{"key": key, "value": str(value)} for key, value in items.items()],
+            )
 
     def update_table_counts(self, tables) -> None:
         self.put_metadata(
             {
-                f"{table}_count": self.conn.execute(
-                    f"SELECT COUNT(*) FROM {_quote_identifier(table)}"
-                ).fetchone()[0]
+                f"{table}_count": self.session.execute(
+                    select(func.count()).select_from(self.table(table))
+                ).scalar_one()
                 for table in tables
             }
         )
 
     def delete_source_fetches(self, source: str, *, context: str | None = None) -> None:
-        sql = "SELECT id FROM upstream_fetches WHERE source = ?"
-        parameters = (source,)
+        fetch = self.model("upstream_fetches")
+        statement = select(fetch.id).where(fetch.source == source)
         if context is not None:
-            sql += " AND context = ?"
-            parameters += (context,)
-        rows = self.conn.execute(sql, parameters)
-        self.delete_fetches([fetch_id for (fetch_id,) in rows])
+            statement = statement.where(fetch.context == context)
+        self.delete_fetches(list(self.session.scalars(statement)))
 
     def store_fetched_response(
         self,
@@ -285,7 +377,7 @@ class SQLiteModelStore:
         self._ensure_response_schema(
             table_name,
             response_model,
-            base_columns={"fetch_id": "INTEGER NOT NULL"},
+            base_columns={"fetch_id": REQUIRED_INT},
             model_stack=(),
         )
 
@@ -342,7 +434,7 @@ class SQLiteModelStore:
         table_name: str,
         model_type: type[BaseModel],
         *,
-        base_columns: Mapping[str, str],
+        base_columns: Mapping[str, ColumnSpec],
         model_stack: tuple[type[BaseModel], ...],
     ) -> None:
         if issubclass(model_type, RootModel):
@@ -354,7 +446,7 @@ class SQLiteModelStore:
                     item_annotation,
                     base_columns={
                         **base_columns,
-                        "position": "INTEGER NOT NULL",
+                        "position": REQUIRED_INT,
                     },
                     model_stack=model_stack,
                 )
@@ -380,7 +472,7 @@ class SQLiteModelStore:
         table_name: str,
         annotation: object,
         *,
-        base_columns: Mapping[str, str],
+        base_columns: Mapping[str, ColumnSpec],
         model_stack: tuple[type[BaseModel], ...],
     ) -> None:
         annotation = _unwrap_optional(annotation)
@@ -406,12 +498,12 @@ class SQLiteModelStore:
         table_name: str,
         model_type: type[BaseModel],
         *,
-        base_columns: Mapping[str, str],
+        base_columns: Mapping[str, ColumnSpec],
         model_stack: tuple[type[BaseModel], ...],
     ) -> None:
         scalar_columns = dict(base_columns)
         if issubclass(model_type, UpstreamSnapshotModel):
-            scalar_columns["payload_json"] = "TEXT NOT NULL"
+            scalar_columns["payload_json"] = REQUIRED_TEXT
         nested_items: list[tuple[str, object, bool]] = []
         include_nested = model_type not in model_stack
 
@@ -440,11 +532,11 @@ class SQLiteModelStore:
         next_stack = (*model_stack, model_type)
         for field_name, annotation, is_list in nested_items:
             child_base_columns = {
-                "fetch_id": "INTEGER NOT NULL",
-                "parent_store_id": "INTEGER NOT NULL",
+                "fetch_id": REQUIRED_INT,
+                "parent_store_id": REQUIRED_INT,
             }
             if is_list:
-                child_base_columns["position"] = "INTEGER NOT NULL"
+                child_base_columns["position"] = REQUIRED_INT
             self._ensure_annotation_schema(
                 f"{table_name}_{field_name}",
                 annotation,
@@ -452,28 +544,40 @@ class SQLiteModelStore:
                 model_stack=next_stack,
             )
 
-    def _ensure_table(self, table_name: str, columns: Mapping[str, str]) -> None:
-        if table_name not in self._known_columns:
-            self.conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {_quote_identifier(table_name)} "
-                '("store_id" INTEGER PRIMARY KEY AUTOINCREMENT)'
-            )
-            existing = {
-                row[1]
-                for row in self.conn.execute(
-                    f"PRAGMA table_info({_quote_identifier(table_name)})"
+    def _ensure_table(
+        self, table_name: str, columns: Mapping[str, ColumnSpec]
+    ) -> Table:
+        table = self._registry.metadata.tables.get(table_name)
+        if table is None:
+            if not self.has_table(table_name):
+                return self.register_table(
+                    table_name,
+                    Column("store_id", Integer, primary_key=True, nullable=True),
+                    *(
+                        spec.column(name)
+                        for name, spec in columns.items()
+                        if name != "store_id"
+                    ),
+                    sqlite_autoincrement=True,
                 )
-            }
-            self._known_columns[table_name] = existing
+            table = self.table(table_name)
 
-        for name, column_type in columns.items():
-            if name in self._known_columns[table_name]:
-                continue
-            self.conn.execute(
-                f"ALTER TABLE {_quote_identifier(table_name)} "
-                f"ADD COLUMN {_quote_identifier(name)} {column_type}"
+        missing = [
+            (name, spec) for name, spec in columns.items() if name not in table.c
+        ]
+        if missing:
+            migration = Operations(
+                MigrationContext.configure(self.session.connection())
             )
-            self._known_columns[table_name].add(name)
+            mapper = inspect(self.model(table_name))
+            for name, spec in missing:
+                column = spec.column(name)
+                migration.add_column(table_name, spec.column(name))
+                table.append_column(column)
+                mapper.add_property(name, column)
+                if name == "fetch_id" and self._fetch_tables is not None:
+                    self._fetch_tables.add(table_name)
+        return table
 
     def _insert_model(
         self,
@@ -485,27 +589,27 @@ class SQLiteModelStore:
         parent_store_id: int | None = None,
         position: int | None = None,
     ) -> int:
-        scalar_columns: dict[str, str] = {
-            "fetch_id": "INTEGER NOT NULL",
+        scalar_columns: dict[str, ColumnSpec] = {
+            "fetch_id": REQUIRED_INT,
         }
         scalar_values: dict[str, object] = {"fetch_id": fetch_id}
         if isinstance(model, UpstreamSnapshotModel):
-            scalar_columns["payload_json"] = "TEXT NOT NULL"
+            scalar_columns["payload_json"] = REQUIRED_TEXT
             scalar_values["payload_json"] = model.model_dump_json(
                 by_alias=True, exclude_unset=True
             )
 
         if parent_store_id is not None:
-            scalar_columns["parent_store_id"] = "INTEGER NOT NULL"
+            scalar_columns["parent_store_id"] = REQUIRED_INT
             scalar_values["parent_store_id"] = parent_store_id
 
         if position is not None:
-            scalar_columns["position"] = "INTEGER NOT NULL"
+            scalar_columns["position"] = REQUIRED_INT
             scalar_values["position"] = position
 
         for key, value in context.items():
             scalar_columns[key] = (
-                _column_type(type(value)) if value is not None else "TEXT"
+                _column_type(type(value)) if value is not None else TEXT
             )
             scalar_values[key] = _scalar_value(value)
 
@@ -599,10 +703,10 @@ class SQLiteModelStore:
         parent_store_id: int,
         position: int,
     ) -> None:
-        columns: dict[str, str] = {
-            "fetch_id": "INTEGER NOT NULL",
-            "parent_store_id": "INTEGER NOT NULL",
-            "position": "INTEGER NOT NULL",
+        columns: dict[str, ColumnSpec] = {
+            "fetch_id": REQUIRED_INT,
+            "parent_store_id": REQUIRED_INT,
+            "position": REQUIRED_INT,
             "value": _column_type(annotation),
         }
         values: dict[str, object] = {
@@ -614,9 +718,7 @@ class SQLiteModelStore:
 
         for key, context_value in context.items():
             columns[key] = (
-                _column_type(type(context_value))
-                if context_value is not None
-                else "TEXT"
+                _column_type(type(context_value)) if context_value is not None else TEXT
             )
             values[key] = _scalar_value(context_value)
 
@@ -675,15 +777,15 @@ class SQLiteModelStore:
         context: Mapping[str, Scalar | None],
         parent_store_id: int | None,
         position: int | None,
-    ) -> tuple[dict[str, str], dict[str, object]]:
-        columns: dict[str, str] = {"fetch_id": "INTEGER NOT NULL"}
+    ) -> tuple[dict[str, ColumnSpec], dict[str, object]]:
+        columns: dict[str, ColumnSpec] = {"fetch_id": REQUIRED_INT}
         values: dict[str, object] = {"fetch_id": fetch_id}
 
         if parent_store_id is not None:
-            columns["parent_store_id"] = "INTEGER NOT NULL"
+            columns["parent_store_id"] = REQUIRED_INT
             values["parent_store_id"] = parent_store_id
         if position is not None:
-            columns["position"] = "INTEGER NOT NULL"
+            columns["position"] = REQUIRED_INT
             values["position"] = position
 
         for key, context_value in context.items():
@@ -708,11 +810,11 @@ class SQLiteModelStore:
             parent_store_id=parent_store_id,
             position=position,
         )
-        nested_items: list[tuple[str, JsonValue]] = []
+        nested_items: list[tuple[str, object]] = []
 
         for key, item in value.items():
             if isinstance(item, Mapping | list):
-                nested_items.append((key, item))  # type: ignore[arg-type]
+                nested_items.append((key, item))
                 continue
             columns[key] = _json_column_type(item)
             values[key] = _scalar_value(item)
@@ -749,15 +851,16 @@ class SQLiteModelStore:
         self._insert_row(table_name, columns, values)
 
     def _insert_row(
-        self, table_name: str, columns: Mapping[str, str], values: Mapping[str, object]
+        self,
+        table_name: str,
+        columns: Mapping[str, ColumnSpec],
+        values: Mapping[str, object],
     ) -> int:
-        self._ensure_table(table_name, columns)
-        column_names = list(values.keys())
-        placeholders = ", ".join("?" for _ in column_names)
-        cursor = self.conn.execute(
-            f"INSERT INTO {_quote_identifier(table_name)} "
-            f"({', '.join(_quote_identifier(name) for name in column_names)}) "
-            f"VALUES({placeholders})",
-            [values[name] for name in column_names],
+        table = self._ensure_table(table_name, columns)
+        result = cast(
+            CursorResult[Any], self.session.execute(table.insert(), dict(values))
         )
-        return _insert_id(cursor)
+        key = result.inserted_primary_key
+        if key is None or key[0] is None:
+            raise RuntimeError("SQLite insert did not return a row ID")
+        return int(key[0])

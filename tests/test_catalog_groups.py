@@ -1,7 +1,8 @@
 import json
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+from src.http import RequestSession
 from src.platforms.catalog.groups import (
     CATALOG_GROUP_ENDPOINTS,
     CATALOG_GROUP_ENTRIES,
@@ -44,6 +45,7 @@ class CatalogGroupsTest(unittest.IsolatedAsyncioTestCase):
         self.confirmed = self.entries
         self.requests = []
         self.payload = {"体育选项": {"俱乐部": [{"number": "001512"}] * 2, "空": {}}}
+        self.session = Mock(spec=RequestSession, get=self.get, get_json=self.get_json)
 
     async def get(self, url, headers=None, **_kwargs):
         body = '<script type="module" src="/assets/index-new.js"></script>'
@@ -66,7 +68,7 @@ class CatalogGroupsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_new_route_preserves_ordered_groups_and_raw_records(self):
         self.entries.append(route("new", "777"))
-        await refresh_catalog_groups(self, self.store)
+        await refresh_catalog_groups(self.session, self.store)
         self.assertEqual(self.requests, ["66", "43", "777"])
         routes = self.read(
             f"SELECT route_key, source_id FROM {CATALOG_GROUP_ENTRIES} "
@@ -85,7 +87,7 @@ class CatalogGroupsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(payload), self.payload)
 
     async def test_shrink_requires_matching_discovery_and_valid_group_data(self):
-        await refresh_catalog_groups(self, self.store)
+        await refresh_catalog_groups(self.session, self.store)
         dump = self.store.conn.iterdump
         snapshot = list(dump())
         self.entries = [route("math", "66")]
@@ -93,17 +95,17 @@ class CatalogGroupsTest(unittest.IsolatedAsyncioTestCase):
         for confirmation in ([route("other", "66")], RuntimeError("offline")):
             self.confirmed = confirmation
             with self.assertRaises((RuntimeError, ValueError)):
-                await refresh_catalog_groups(self, self.store)
+                await refresh_catalog_groups(self.session, self.store)
             self.assertEqual(self.requests, [])
             self.assertEqual(list(dump()), snapshot)
 
         self.confirmed = self.entries
         original, self.payload = self.payload, {"broken": [None]}
         with self.assertRaises(ValueError):
-            await refresh_catalog_groups(self, self.store)
+            await refresh_catalog_groups(self.session, self.store)
         self.assertEqual(list(dump()), snapshot)
         self.payload = original
-        await refresh_catalog_groups(self, self.store)
+        await refresh_catalog_groups(self.session, self.store)
         self.assertEqual(
             self.read(f"SELECT route_key FROM {CATALOG_GROUP_ENTRIES}"), [("math",)]
         )

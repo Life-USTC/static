@@ -13,10 +13,9 @@ import logging
 import os
 import re
 import shutil
-import sqlite3
 import tempfile
 from collections.abc import Mapping
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +24,8 @@ from urllib.parse import urlencode, urljoin
 
 import httpx
 import yaml
+from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError, NoSuchTableError
 from tenacity import (
     AsyncRetrying,
     retry_if_exception_type,
@@ -352,34 +353,29 @@ class GuestSession:
         size = 0
         preview = bytearray()
         self.download_dir.mkdir(parents=True, exist_ok=True)
-        handle = tempfile.NamedTemporaryFile(  # noqa: SIM115
-            dir=self.download_dir, delete=False
-        )
-        temporary_path = Path(handle.name)
-        try:
-            async for chunk in response.aiter_bytes():
-                size += len(chunk)
-                if size > self.config.max_resource_bytes:
-                    result.too_large = True
-                    break
-                digest.update(chunk)
-                handle.write(chunk)
-                if is_html and len(preview) < _HTML_INSPECT_BYTES:
-                    preview.extend(chunk)
-        finally:
-            handle.close()
+        with ExitStack() as cleanup:
+            with tempfile.NamedTemporaryFile(
+                dir=self.download_dir, delete=False
+            ) as handle:
+                temporary_path = Path(handle.name)
+                cleanup.callback(temporary_path.unlink, missing_ok=True)
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > self.config.max_resource_bytes:
+                        result.too_large = True
+                        return result
+                    digest.update(chunk)
+                    handle.write(chunk)
+                    if is_html and len(preview) < _HTML_INSPECT_BYTES:
+                        preview.extend(chunk)
 
-        if result.too_large:
-            temporary_path.unlink(missing_ok=True)
-            return result
-
-        result.size_bytes = size
-        result.sha256 = digest.hexdigest()
-        if is_html:
-            result.html_preview = preview.decode("utf-8", errors="replace")
-        result.local_path = self._store_download(
-            temporary_path, sha256=result.sha256, final_url=result.final_url
-        )
+            result.size_bytes = size
+            result.sha256 = digest.hexdigest()
+            if is_html:
+                result.html_preview = preview.decode("utf-8", errors="replace")
+            result.local_path = self._store_download(
+                temporary_path, sha256=result.sha256, final_url=result.final_url
+            )
         return result
 
     def _store_download(
@@ -389,9 +385,7 @@ class GuestSession:
         relative = Path("files") / sha256[:2] / f"{sha256}{suffix}"
         destination = self.download_dir / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            temporary_path.unlink(missing_ok=True)
-        else:
+        if not destination.exists():
             os.replace(temporary_path, destination)
         return relative.as_posix()
 
@@ -634,16 +628,6 @@ async def crawl_course(
     return result
 
 
-def _delete_source(store: SQLiteModelStore, source: str) -> None:
-    fetch_ids = [
-        row[0]
-        for row in store.conn.execute(
-            "SELECT id FROM upstream_fetches WHERE source = ?", (source,)
-        )
-    ]
-    store.delete_fetches(fetch_ids)
-
-
 def load_previous_resources(store: SQLiteModelStore) -> dict[str, dict[str, Any]]:
     """Read the last run's resource metadata for conditional requests."""
 
@@ -660,16 +644,21 @@ def load_previous_resources(store: SQLiteModelStore) -> dict[str, dict[str, Any]
         "access_state",
     )
     try:
-        rows = store.conn.execute(
-            f"SELECT {', '.join(columns)} FROM {RESOURCES_SOURCE}"
-        ).fetchall()
-    except sqlite3.DatabaseError:
+        resources = store.table(RESOURCES_SOURCE)
+        if not all(column in resources.c for column in columns):
+            return {}
+        rows = (
+            store.session.execute(select(*(resources.c[column] for column in columns)))
+            .mappings()
+            .all()
+        )
+    except (DBAPIError, NoSuchTableError):
         # A snapshot written before this builder existed has no such table.
         return {}
 
     previous: dict[str, dict[str, Any]] = {}
     for row in rows:
-        record: dict[str, Any] = dict(zip(columns, row, strict=True))
+        record: dict[str, Any] = dict(row)
         url = record.get("requested_url")
         # Only a previously public resource may be revalidated; an
         # auth_required row must be re-checked from scratch, never cached.
@@ -806,9 +795,9 @@ async def make_blackboard(
                     )
                 request_count = session.request_count
 
-            _delete_source(store, PAGES_SOURCE)
-            _delete_source(store, RESOURCES_SOURCE)
-            _delete_source(store, CONTENTS_SOURCE)
+            store.delete_source_fetches(PAGES_SOURCE)
+            store.delete_source_fetches(RESOURCES_SOURCE)
+            store.delete_source_fetches(CONTENTS_SOURCE)
             counts = _store_results(store, config=config, results=results)
             store.put_metadata(
                 {

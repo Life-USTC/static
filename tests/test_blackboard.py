@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -272,6 +273,24 @@ def build_session(
 
 
 class BlackboardCrawlTest(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_download_leaves_no_partial_file(self) -> None:
+        class InterruptedStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield b"part of the resource"
+                raise httpx.ReadError("fixture stream interrupted")
+
+        transport = httpx.MockTransport(
+            lambda _: httpx.Response(200, stream=InterruptedStream())
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            download_dir = Path(directory)
+            session, _ = build_session(transport, download_dir)
+            async with session.client:
+                result = await session.fetch_resource(f"{BASE_URL}/resource.pdf")
+            self.assertEqual(result.status, 0)
+            self.assertIsNone(result.local_path)
+            self.assertEqual(list(download_dir.iterdir()), [])
+
     async def test_crawl_records_content_and_skips_noise(self) -> None:
         denied = "/bbcswebdav/pid-12968-dt-content-rid-50851_1/xid-50851_1"
         transport = RecordingTransport(resource_status={denied: 403})

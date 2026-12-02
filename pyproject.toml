@@ -5,6 +5,7 @@ description = "School catalog, timetable and activity snapshots for Life@USTC"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "alembic>=1.20.1,<2",
     "beautifulsoup4>=4.15.0",
     "httpx>=0.29.0",
     "patchright>=1.64.4",
@@ -15,6 +16,7 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.4",
     "rich>=15.0.0",
+    "sqlalchemy>=2.0.58,<3",
     "tenacity>=9.2.1",
 ]
 
@@ -41,8 +43,6 @@ lint.select = [
 
 [tool.ruff.lint.per-file-ignores]
 "src/models/*.py" = ["N815"]
-"src/utils/catalog.py" = ["N806"]
-"src/utils/jw.py" = ["N802", "N806", "N816"]
 "tools/bus_data_gen.py" = ["N816"]
 
 [tool.ruff.format]

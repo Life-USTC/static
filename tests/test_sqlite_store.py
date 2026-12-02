@@ -1,6 +1,9 @@
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+
+from sqlalchemy import select
 
 from src.sqlite_store import SQLiteModelStore
 
@@ -17,13 +20,38 @@ class SQLiteModelStoreCacheTest(unittest.TestCase):
 
             reopened = SQLiteModelStore(path, reset=False)
             try:
-                count = reopened.conn.execute(
-                    "SELECT COUNT(*) FROM upstream_fetches WHERE source = 'source'"
-                ).fetchone()[0]
+                fetch = reopened.model("upstream_fetches")
+                saved = reopened.session.scalars(select(fetch)).one()
+                self.assertEqual(saved.source, "source")
+                self.assertEqual(saved.url, "https://example.test")
             finally:
                 reopened.close()
 
-        self.assertEqual(count, 1)
+    def test_reflected_numeric_column_keeps_large_integer_precision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.sqlite"
+            with closing(SQLiteModelStore(path)) as store:
+                store.conn.execute(
+                    "CREATE TABLE cached_values (store_id INTEGER PRIMARY KEY, "
+                    "fetch_id INTEGER NOT NULL, value NUMERIC)"
+                )
+
+            with closing(SQLiteModelStore(path, reset=False)) as store:
+                fetch_id = store.record_fetch(
+                    source="cached_values", method="GET", url="https://example.test"
+                )
+                value = 2**53 + 1
+                store.store_json_response(
+                    table_name="cached_values",
+                    payload={"value": value},
+                    fetch_id=fetch_id,
+                )
+                self.assertEqual(
+                    store.conn.execute(
+                        "SELECT value, typeof(value) FROM cached_values"
+                    ).fetchone(),
+                    (value, "integer"),
+                )
 
     def test_delete_fetches_removes_rows_from_all_fetch_id_tables(self) -> None:
         store = SQLiteModelStore(":memory:")

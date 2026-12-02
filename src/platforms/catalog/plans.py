@@ -8,6 +8,18 @@ from datetime import UTC, datetime
 from typing import Annotated, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, Strict, TypeAdapter
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    ForeignKey,
+    Index,
+    Integer,
+    Text,
+    delete,
+    null,
+    select,
+)
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from src.batch import fetch_in_batches, refresh_due
 from src.http import RequestSession
@@ -133,20 +145,24 @@ async def _fetch_resources(
 def _cached(
     store: SQLiteModelStore, table: str, id_column: str, now: datetime
 ) -> dict[int, Resource]:
-    conn = store.conn
     if not store.has_table(table):
         return {}
 
-    summary = "data.summary_json" if table == PROGRAM_INFO_TABLE else "NULL"
+    data = store.table(table)
+    fetch = store.table("upstream_fetches")
+    summary = data.c.summary_json if table == PROGRAM_INFO_TABLE else null()
     return {
         id_: Resource(
             payload, fetch_id, not refresh_due(f"{table}/{id_}", fetched, now), index
         )
-        for id_, payload, fetch_id, fetched, index in conn.execute(
-            f"SELECT data.{id_column}, data.payload_json, fetch.id, "
-            f"fetch.fetched_at, {summary} "
-            f"FROM {table} data JOIN upstream_fetches fetch "
-            "ON fetch.id = data.fetch_id",
+        for id_, payload, fetch_id, fetched, index in store.session.execute(
+            select(
+                data.c[id_column],
+                data.c.payload_json,
+                fetch.c.id,
+                fetch.c.fetched_at,
+                summary,
+            ).join(fetch, fetch.c.id == data.c.fetch_id)
         )
     }
 
@@ -193,30 +209,54 @@ def _memberships(
 
 
 def _create_tables(store: SQLiteModelStore) -> None:
-    fetch = "fetch_id INTEGER NOT NULL REFERENCES upstream_fetches(id)"
-    # Execute each statement individually to keep the refresh savepoint open.
-    for statement in (
-        f"CREATE TABLE IF NOT EXISTS {PROGRAM_TREE_TABLE} ("
-        f"id INTEGER PRIMARY KEY CHECK (id = 1), {fetch}, payload_json TEXT NOT NULL)",
-        f"CREATE TABLE IF NOT EXISTS {PROGRAM_INFO_TABLE} ("
-        "program_id INTEGER PRIMARY KEY, "
-        f"{fetch}, department_id INTEGER NOT NULL, major_id INTEGER NOT NULL, "
-        "grade TEXT NOT NULL, train_type TEXT, summary_json TEXT NOT NULL, "
-        "payload_json TEXT NOT NULL)",
-        f"CREATE TABLE IF NOT EXISTS {COURSE_MODULE_TABLE} ("
-        f"module_id INTEGER PRIMARY KEY, {fetch}, payload_json TEXT NOT NULL)",
-        f"CREATE TABLE IF NOT EXISTS {PROGRAM_COURSES_TABLE} ("
-        f"program_id INTEGER NOT NULL REFERENCES {PROGRAM_INFO_TABLE}(program_id), "
-        "position INTEGER NOT NULL, course_code TEXT NOT NULL, course_id INTEGER, "
-        "module_id INTEGER NOT NULL, public_module_id INTEGER REFERENCES "
-        f"{COURSE_MODULE_TABLE}(module_id), module_path_json TEXT NOT NULL, "
-        "course_position INTEGER NOT NULL, compulsory INTEGER, "
-        "terms_json TEXT NOT NULL, "
-        "PRIMARY KEY (program_id, position))",
-        f"CREATE INDEX IF NOT EXISTS {PROGRAM_COURSES_TABLE}_code "
-        f"ON {PROGRAM_COURSES_TABLE}(course_code, program_id)",
-    ):
-        store.conn.execute(statement)
+    fetches = store.table("upstream_fetches")
+
+    def origin():
+        return Column("fetch_id", Integer, ForeignKey(fetches.c.id), nullable=False)
+
+    tree_id = Column("id", Integer, primary_key=True, nullable=True)
+    store.register_table(
+        PROGRAM_TREE_TABLE,
+        tree_id,
+        origin(),
+        Column("payload_json", Text, nullable=False),
+        CheckConstraint(tree_id == 1),
+    )
+    programs = store.register_table(
+        PROGRAM_INFO_TABLE,
+        Column("program_id", Integer, primary_key=True, nullable=True),
+        origin(),
+        Column("department_id", Integer, nullable=False),
+        Column("major_id", Integer, nullable=False),
+        Column("grade", Text, nullable=False),
+        Column("train_type", Text),
+        Column("summary_json", Text, nullable=False),
+        Column("payload_json", Text, nullable=False),
+    )
+    modules = store.register_table(
+        COURSE_MODULE_TABLE,
+        Column("module_id", Integer, primary_key=True, nullable=True),
+        origin(),
+        Column("payload_json", Text, nullable=False),
+    )
+    courses = store.register_table(
+        PROGRAM_COURSES_TABLE,
+        Column(
+            "program_id", Integer, ForeignKey(programs.c.program_id), primary_key=True
+        ),
+        Column("position", Integer, primary_key=True),
+        Column("course_code", Text, nullable=False),
+        Column("course_id", Integer),
+        Column("module_id", Integer, nullable=False),
+        Column("public_module_id", Integer, ForeignKey(modules.c.module_id)),
+        Column("module_path_json", Text, nullable=False),
+        Column("course_position", Integer, nullable=False),
+        Column("compulsory", Integer),
+        Column("terms_json", Text, nullable=False),
+    )
+    Index(f"{courses.name}_code", courses.c.course_code, courses.c.program_id).create(
+        store.session.connection(), checkfirst=True
+    )
 
 
 def _save_resources(
@@ -227,22 +267,37 @@ def _save_resources(
     previous: dict[int, Resource],
     index: dict[int, PlanSummary] | None = None,
 ) -> None:
-    conn = store.conn
-    id_column = "module_id" if index is None else "program_id"
-    conn.executemany(
-        f"DELETE FROM {table} WHERE {id_column} = ?",
-        ((id_,) for id_ in previous.keys() - resources.keys()),
-    )
+    db = store.session
+    data = store.table(table)
+    id_column = data.c.module_id if index is None else data.c.program_id
+    if removed := previous.keys() - resources.keys():
+        db.execute(delete(data).where(id_column.in_(removed)))
 
     for id_, resource in resources.items():
         if resource.fetch_id is None:
             fetch_id = store.record_fetch(
                 source=table, method="GET", url=f"{url}/{id_}"
             )
-            summary = index[id_] if index is not None else ()
-            row = (id_, fetch_id, *summary, resource.payload_json)
-            slots = ", ".join("?" for _ in row)
-            conn.execute(f"INSERT OR REPLACE INTO {table} VALUES ({slots})", row)
+            row = {
+                id_column.key: id_,
+                "fetch_id": fetch_id,
+                "payload_json": resource.payload_json,
+            }
+            if index is not None:
+                row.update(
+                    zip(
+                        (
+                            "department_id",
+                            "major_id",
+                            "grade",
+                            "train_type",
+                            "summary_json",
+                        ),
+                        index[id_],
+                        strict=True,
+                    )
+                )
+            db.execute(sqlite_insert(data).prefix_with("OR REPLACE"), row)
 
 
 async def refresh_study_plans(session: RequestSession, store: SQLiteModelStore) -> None:
@@ -294,44 +349,40 @@ async def refresh_study_plans(session: RequestSession, store: SQLiteModelStore) 
         != {id_: resource.payload_json for id_, resource in new.items()}
         for old, new in ((old_programs, programs), (old_modules, modules))
     )
-    conn = store.conn
-    conn.execute("SAVEPOINT public_study_plans")
-    try:
+    db = store.session
+    with store.savepoint():
         _create_tables(store)
         tree_fetch = store.record_fetch(
             source=PROGRAM_TREE_TABLE, method="GET", url=PROGRAM_TREE_URL
         )
-        conn.execute(
-            f"INSERT OR REPLACE INTO {PROGRAM_TREE_TABLE} VALUES (1, ?, ?)",
-            (tree_fetch, catalog_json(tree)),
+        db.execute(
+            sqlite_insert(store.table(PROGRAM_TREE_TABLE)).prefix_with("OR REPLACE"),
+            {"id": 1, "fetch_id": tree_fetch, "payload_json": catalog_json(tree)},
         )
+        courses = store.table(PROGRAM_COURSES_TABLE)
         if changed:
-            conn.execute(f"DELETE FROM {PROGRAM_COURSES_TABLE}")
+            db.execute(delete(courses))
         plan_args = PROGRAM_INFO_TABLE, PROGRAM_INFO_URL, programs, old_programs, index
         module_args = COURSE_MODULE_TABLE, COURSE_MODULE_URL, modules, old_modules
         _save_resources(store, *plan_args)
         _save_resources(store, *module_args)
         if changed:
-            conn.executemany(
-                f"INSERT INTO {PROGRAM_COURSES_TABLE} "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    (id_, position, *row)
-                    for id_, roots in plan_roots.items()
-                    for position, row in enumerate(_memberships(roots, module_payloads))
-                ),
-            )
+            columns = tuple(column.key for column in courses.columns)
+            memberships = [
+                dict(zip(columns, (id_, position, *row), strict=True))
+                for id_, roots in plan_roots.items()
+                for position, row in enumerate(_memberships(roots, module_payloads))
+            ]
+            if memberships:
+                db.execute(courses.insert(), memberships)
+        fetches = store.table("upstream_fetches")
         for table in (PROGRAM_TREE_TABLE, PROGRAM_INFO_TABLE, COURSE_MODULE_TABLE):
-            conn.execute(
-                "DELETE FROM upstream_fetches WHERE source = ? "
-                f"AND id NOT IN (SELECT fetch_id FROM {table})",
-                (table,),
+            db.execute(
+                delete(fetches).where(
+                    fetches.c.source == table,
+                    fetches.c.id.not_in(select(store.table(table).c.fetch_id)),
+                )
             )
         store.update_table_counts(
             (PROGRAM_INFO_TABLE, COURSE_MODULE_TABLE, PROGRAM_COURSES_TABLE)
         )
-    except BaseException:
-        conn.execute("ROLLBACK TO public_study_plans")
-        raise
-    finally:
-        conn.execute("RELEASE public_study_plans")
