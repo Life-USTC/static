@@ -2,7 +2,7 @@ name: Static Snapshot
 
 on:
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "17 0 * * *"
   push:
     branches:
       - master
@@ -151,10 +151,23 @@ jobs:
         with:
           pattern: static-*
           path: parts/
-      - name: Assemble snapshot and assets
+      - name: Merge platform snapshots
         run: |
           uv run --no-dev python -m tools.platform_snapshots merge parts build
+      - name: Copy static assets
+        run: |
           cp -R static/. build/
+      - name: Restore generated room maps
+        id: room-maps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/room_maps.json
+            build/imgs/rooms/
+          key: room-maps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.python-version', 'uv.lock', 'tools/room_maps.py', 'static/room_map_annotations.json', 'static/imgs/**') }}
+      - name: Generate room maps
+        if: steps.room-maps.outputs.cache-hit != 'true'
+        run: |
           uv run --no-dev python -m tools.room_maps --source-dir static --output-dir build
       - name: Verify SQLite snapshots and schemas
         run: |

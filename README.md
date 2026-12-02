@@ -115,7 +115,9 @@ User-Agent 标明项目地址，并有每课程页数 / 资源数 / 单文件大
 
 ## 给贡献者
 
-日更 CD 使用 academic、jw、young、blackboard 四个 matrix 任务，各自复用上次完整快照并独立采集。
+日更 CD 使用 academic、jw、young、blackboard 四个 matrix 任务，各自恢复上次可用快照并独立采集。
+academic 采集 Catalog 的课程目录、考试、开课名单和培养方案，也读取 JW 课表与教室资料。
+jw 独立从教务系统的全校开课查询补充课程与教学班资料。
 汇总任务只替换对应平台的数据、重映射抓取记录 ID，统一检查 SQLite、契约与静态资源后才发布。
 `python main.py --platform academic` 可单独运行课程/教务任务，`--platform jw` 独立补充 JW 资料；省略该参数仍可本地完整构建。
 
