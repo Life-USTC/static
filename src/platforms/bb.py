@@ -11,7 +11,6 @@ import asyncio
 import hashlib
 import logging
 import os
-import re
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -835,15 +834,7 @@ async def collect_blackboard(
                 partial(_blackboard_gateway_http, entry=entry),
                 school.client,
             ):
-                page = school.page
-                assert page is not None
-                await page.goto(entry.final_url, wait_until="domcontentloaded")
-                await page.get_by_role("link", name="登录", exact=True).click()
-                await page.wait_for_url(
-                    re.compile(r"^https://www\.bb\.ustc\.edu\.cn/(?!nginx_auth)"),
-                    wait_until="domcontentloaded",
-                )
-                await school.sync_cookies_from_page()
+                raise RuntimeError("Blackboard gateway rejected the portal identity")
             if session._owns_client:
                 await session.client.aclose()
             session.client = school.client

@@ -1,13 +1,16 @@
 import os
 import unittest
 from functools import partial
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import httpx
-from patchright.async_api import BrowserContext, Page
 
 from src.http import RequestSession
-from src.platforms.passport import USTCSession
+from src.platforms.passport import (
+    USTCSession,
+    _create_request_http_client,
+    _service_redirects,
+)
 from tests.test_auth import CATALOG_SSO_URL
 
 
@@ -18,7 +21,7 @@ def catalog_callback(request: httpx.Request) -> httpx.Response:
                 302,
                 headers={"location": "https://id.ustc.edu.cn/login?service=catalog"},
             )
-        case "id.ustc.edu.cn", "/login":
+        case "id.ustc.edu.cn", "/login" | "/cas/login":
             return httpx.Response(
                 302,
                 headers={
@@ -43,88 +46,37 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
             patch.dict(
                 os.environ,
                 {
-                    "USTC_PASSPORT_USERNAME": "user",
-                    "USTC_PASSPORT_PASSWORD": "password",
+                    "USTC_PORTAL_TOKEN": "user",
+                    "USTC_IDENTITY": "graduate",
                 },
                 clear=True,
             ),
         ):
             self.passport = USTCSession()
-        self.page = MagicMock(spec=Page)
-        self.page.context = MagicMock(spec=BrowserContext)
-        self.passport.page = self.page
 
-    async def test_http_client_preserves_browser_cookie_scope(self) -> None:
-        requests: list[httpx.Request] = []
-        login_url = "https://auth.example.test/private"
-        child_url = "https://child.auth.example.test/private"
+    async def test_host_cookie_is_not_forwarded_to_child(self):
+        seen = []
 
-        def handler(request: httpx.Request) -> httpx.Response:
-            requests.append(request)
-            if request.url.path == "/private/redirect":
-                return httpx.Response(302, headers={"location": child_url})
-            if str(request.url) == login_url:
+        def handler(request):
+            seen.append(request)
+            if request.url.host == "id.ustc.edu.cn":
                 return httpx.Response(
-                    200, headers={"set-cookie": "issued=test; Path=/private; Secure"}
+                    200,
+                    headers={"set-cookie": "SOURCEID_TGC=fixture; Path=/cas/; Secure"},
                 )
             return httpx.Response(200)
 
-        self.passport.context = self.page.context
-        self.page.evaluate.return_value = "test"
-        browser_cookie = {
-            "name": "host",
-            "value": "test",
-            "domain": "auth.example.test",
-            "path": "/private",
-            "secure": True,
-            "expires": -1,
-        }
-        self.page.context.cookies.return_value = [
-            browser_cookie,
-            dict(browser_cookie, name="domain", domain=".example.test"),
-            dict(browser_cookie, name="expired", expires=1),
-            dict(browser_cookie, name="partitioned", partitionKey="https://other.test"),
-            dict(browser_cookie, name="missing_domain", domain=""),
-        ]
         with patch(
             "src.platforms.passport.httpx.AsyncClient",
             partial(httpx.AsyncClient, transport=httpx.MockTransport(handler)),
         ):
-            client = await self.passport._create_http_client()
-
-        async def unsuccessful_callback(client: httpx.AsyncClient) -> bool:
-            client.cookies.set("partial", "test", domain="auth.example.test")
-            return False
-
-        async with client:
-            await client.get(login_url)
-            await client.get("http://auth.example.test/private")
-            await client.get("https://auth.example.test/private-not-in-scope")
-            await client.get("https://outside.test/private")
-            self.assertFalse(
-                await self.passport._try_service_http(
-                    "Fixture", unsuccessful_callback, client
-                )
+            client = _create_request_http_client(
+                cookies=httpx.Cookies(), user_agent="fixture"
             )
-            await client.get(login_url + "/redirect")
-
-        self.assertEqual(str(requests[-1].url), child_url)
-        self.assertEqual(
-            [
-                set(request.headers["cookie"].split("; "))
-                if "cookie" in request.headers
-                else set()
-                for request in requests
-            ],
-            [
-                {"host=test", "domain=test"},
-                set(),
-                set(),
-                set(),
-                {"host=test", "domain=test", "issued=test"},
-                {"domain=test"},
-            ],
-        )
+        async with client:
+            await client.get("https://id.ustc.edu.cn/cas/login")
+            await client.get("https://child.id.ustc.edu.cn/cas/login")
+        self.assertNotIn("cookie", seen[-1].headers)
 
     async def test_http_callbacks_use_passport_cookie_and_keep_service_sessions(
         self,
@@ -170,9 +122,7 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             client.cookies.set("CASTGC", "test", domain="id.ustc.edu.cn")
-            await self.passport._after_login(
-                RequestSession(client=client, page=self.page)
-            )
+            await self.passport._after_login(RequestSession(client=client, page=None))
             self.assertEqual(
                 client.cookies.get("ustc_cas_auth", domain="catalog.ustc.edu.cn"),
                 "test",
@@ -180,12 +130,15 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 client.cookies.get("JW_SESSION", domain="jw.ustc.edu.cn"), "test"
             )
-        self.page.goto.assert_not_awaited()
-        self.page.context.cookies.assert_not_awaited()
 
-    async def test_catalog_uses_browser_without_a_valid_http_session(self) -> None:
+    async def test_catalog_fails_without_a_valid_http_session(self) -> None:
         def insecure_redirect(request: httpx.Request) -> httpx.Response:
-            self.assertEqual(str(request.url), CATALOG_SSO_URL)
+            self.assertEqual(
+                str(request.url),
+                CATALOG_SSO_URL.replace(
+                    "passport.ustc.edu.cn/login", "id.ustc.edu.cn/cas/login"
+                ),
+            )
             return httpx.Response(
                 302, headers={"location": "http://id.ustc.edu.cn/login"}
             )
@@ -208,22 +161,14 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
             without_session_cookie,
             clears_session_cookie,
         ):
-            with (
-                self.subTest(scenario=handler.__name__),
-                patch.object(self.passport, "_finish_login") as finish,
-            ):
-                self.page.reset_mock()
+            with self.subTest(scenario=handler.__name__):
                 async with httpx.AsyncClient(
                     transport=httpx.MockTransport(handler), follow_redirects=True
                 ) as client:
-                    await self.passport._after_login(
-                        RequestSession(client=client, page=self.page)
-                    )
-                self.page.goto.assert_awaited_once_with(
-                    CATALOG_SSO_URL, wait_until="domcontentloaded"
-                )
-                finish.assert_awaited_once()
-                self.page.context.cookies.assert_awaited_once()
+                    with self.assertRaisesRegex(RuntimeError, "Catalog rejected"):
+                        await self.passport._after_login(
+                            RequestSession(client=client, page=None)
+                        )
 
     async def test_jw_transport_failure_preserves_catalog_session(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -240,28 +185,38 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
                 raise httpx.ConnectError("unavailable")
             return catalog_callback(request)
 
-        self.page.context.cookies.return_value = [
-            {
-                "name": "JW_SESSION",
-                "value": "browser",
-                "domain": "jw.ustc.edu.cn",
-                "path": "/",
-            }
-        ]
-        with patch.object(self.passport, "_login_jw") as browser_jw:
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(handler)
-            ) as client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(RuntimeError, "JW rejected"):
                 await self.passport._after_login(
-                    RequestSession(client=client, page=self.page)
+                    RequestSession(client=client, page=None)
                 )
-                self.assertEqual(
-                    client.cookies.get("ustc_cas_auth", domain="catalog.ustc.edu.cn"),
-                    "test",
+            self.assertEqual(
+                client.cookies.get("ustc_cas_auth", domain="catalog.ustc.edu.cn"),
+                "test",
+            )
+
+    async def test_redirect_to_legacy_alias_uses_id_cookie(self):
+        seen = []
+
+        def handler(request):
+            seen.append(str(request.url))
+            if request.url.host == "jw.ustc.edu.cn":
+                return httpx.Response(
+                    302,
+                    headers={
+                        "location": "https://passport.ustc.edu.cn/login?service=jw"
+                    },
                 )
-                self.assertEqual(
-                    client.cookies.get("JW_SESSION", domain="jw.ustc.edu.cn"), "browser"
-                )
-                self.assertNotIn("PARTIAL_SESSION", client.cookies)
-        browser_jw.assert_awaited_once()
-        self.page.goto.assert_not_awaited()
+            self.assertEqual(request.url.host, "id.ustc.edu.cn")
+            self.assertEqual(request.url.path, "/cas/login")
+            self.assertEqual(request.headers["cookie"], "SOURCEID_TGC=fixture")
+            return httpx.Response(200)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            client.cookies.set(
+                "SOURCEID_TGC", "fixture", domain="id.ustc.edu.cn", path="/cas/"
+            )
+            await _service_redirects(
+                client, "https://jw.ustc.edu.cn/ucas-sso/login", "jw.ustc.edu.cn"
+            )
+        self.assertEqual(len(seen), 2)
