@@ -108,19 +108,34 @@ def _is_catalog_auth_cookie(cookie: Cookie) -> bool:
 async def _catalog_service_http(client: httpx.AsyncClient) -> bool:
     responses = await _service_redirects(client, CATALOG_SSO_URL, _CATALOG_HOST)
     final = responses[-1]
-    return (
+    issued_session = any(
+        response.url.host == _CATALOG_HOST
+        and response.url.path == "/ustc_cas_login"
+        and response.is_redirect
+        and any(_is_catalog_auth_cookie(cookie) for cookie in response.cookies.jar)
+        for response in responses[:-1]
+    )
+    retained_session = any(
+        _is_catalog_auth_cookie(cookie) for cookie in client.cookies.jar
+    )
+    authenticated = (
         final.status_code == 200
         and final.url.host == _CATALOG_HOST
         and final.url.path == "/"
-        and any(
-            response.url.host == _CATALOG_HOST
-            and response.url.path == "/ustc_cas_login"
-            and response.is_redirect
-            and any(_is_catalog_auth_cookie(cookie) for cookie in response.cookies.jar)
-            for response in responses[:-1]
-        )
-        and any(_is_catalog_auth_cookie(cookie) for cookie in client.cookies.jar)
+        and issued_session
+        and retained_session
     )
+    if not authenticated:
+        logging.getLogger(__name__).info(
+            "Catalog callback received %s after %d redirects "
+            "(service=%s, issued=%s, retained=%s)",
+            final.status_code,
+            len(responses) - 1,
+            final.url.host == _CATALOG_HOST,
+            issued_session,
+            retained_session,
+        )
+    return authenticated
 
 
 async def _jw_service_http(client: httpx.AsyncClient) -> bool:
@@ -414,8 +429,10 @@ class USTCSession:
                         monotonic() - started,
                     )
                     return True
-        except (httpx.InvalidURL, httpx.RequestError, TimeoutError):
-            pass
+        except (httpx.InvalidURL, httpx.RequestError, TimeoutError) as error:
+            self.logger.info(
+                "%s HTTP sign-in interrupted: %s", label, type(error).__name__
+            )
         client.cookies = previous_cookies
         self.logger.info(
             "%s HTTP sign-in fell back to the browser after %.1fs",
