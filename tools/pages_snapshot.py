@@ -6,13 +6,29 @@ import hashlib
 import json
 import re
 import shutil
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from src.sqlite_store import SNAPSHOT_FILENAME, _quote_identifier
+from sqlalchemy import (
+    Connection,
+    MetaData,
+    Table,
+    delete,
+    func,
+    literal,
+    select,
+    true,
+)
+
+from src.sqlite_backend import begin_sqlite_transaction, sqlite_driver
+from src.sqlite_store import SNAPSHOT_FILENAME
 from tools.snapshot_health import build_health
+from tools.sqlite_file import (
+    check_foreign_keys,
+    check_snapshot_integrity,
+    snapshot_connection,
+    vacuum_snapshot,
+)
 
 FULL_SNAPSHOT_FILENAME = SNAPSHOT_FILENAME + ".gz"
 MANIFEST_FILENAME = "snapshot-manifest.json"
@@ -26,37 +42,41 @@ TERM_METADATA = re.compile(r"catalog_semester_details_[0-9]+$")
 DIAGNOSTICS = (".*", "*.observed.schema.json", "contract-report.json")
 
 
-def compact(db: sqlite3.Connection) -> None:
-    db.create_function(
-        "catalog",
-        1,
-        lambda name: bool(
-            name and (name.startswith("jw_catalog_") or CATALOG.match(name))
-        ),
-    )
-    tables = db.execute(
-        "SELECT name FROM sqlite_schema WHERE type='table' AND catalog(name)"
-    ).fetchall()
-    for (table,) in tables:
-        db.execute(f"DROP TABLE {_quote_identifier(table)}")
-    db.execute("DELETE FROM upstream_fetches WHERE catalog(source)")
-    for (table,) in db.execute("""
-        SELECT s.name FROM sqlite_schema s JOIN pragma_table_info(s.name) c
-        ON c.name='fetch_id' WHERE s.type='table'
-    """):
-        if db.execute(
-            f"SELECT 1 FROM {_quote_identifier(table)} WHERE fetch_id NOT IN "
-            "(SELECT id FROM upstream_fetches) LIMIT 1"
-        ).fetchone():
-            raise ValueError(f"{table} contains a missing fetch reference")
-    db.create_function(
-        "term_metadata", 1, lambda name: bool(name and TERM_METADATA.match(name))
-    )
-    db.execute("DELETE FROM metadata WHERE catalog(key) OR term_metadata(key)")
-    if db.execute("PRAGMA foreign_key_check").fetchone():
-        raise ValueError("Incomplete legacy SQLite relationships")
-    db.commit()
-    db.execute("VACUUM")
+def _omitted_from_legacy(name: str | None) -> bool:
+    return bool(name and (name.startswith("jw_catalog_") or CATALOG.match(name)))
+
+
+def _legacy_metadata_excluded(name: str | None) -> bool:
+    return _omitted_from_legacy(name) or bool(name and TERM_METADATA.match(name))
+
+
+def compact(db: Connection) -> None:
+    schema = MetaData()
+    schema.reflect(bind=db)
+    removed = [
+        table for table in schema.tables.values() if _omitted_from_legacy(table.name)
+    ]
+    schema.drop_all(db, tables=removed)
+    driver = sqlite_driver(db)
+    driver.create_function("omit_catalog", 1, _omitted_from_legacy)
+    driver.create_function("omit_metadata", 1, _legacy_metadata_excluded)
+    fetches = schema.tables["upstream_fetches"]
+    db.execute(delete(fetches).where(func.omit_catalog(fetches.c.source)))
+    for table in schema.tables.values():
+        if _omitted_from_legacy(table.name) or "fetch_id" not in table.c:
+            continue
+        missing = (
+            select(literal(1))
+            .select_from(table)
+            .where(table.c.fetch_id.not_in(select(fetches.c.id)))
+            .limit(1)
+        )
+        if db.execute(missing).first() is not None:
+            raise ValueError(f"{table.name} contains a missing fetch reference")
+    metadata = schema.tables["metadata"]
+    db.execute(delete(metadata).where(func.omit_metadata(metadata.c.key)))
+    check_foreign_keys(db, "Incomplete legacy SQLite relationships")
+    vacuum_snapshot(db)
 
 
 def copy_snapshot(source: Path, snapshot: Path, publish: bool) -> None:
@@ -67,9 +87,10 @@ def copy_snapshot(source: Path, snapshot: Path, publish: bool) -> None:
         return
     raw = source / SNAPSHOT_FILENAME
     # Pin the rollback-journal database while copying its exact bytes.
-    with closing(sqlite3.connect(f"{raw.as_uri()}?mode=ro", uri=True)) as db:
-        db.execute("BEGIN")
-        db.execute("SELECT key FROM metadata LIMIT 1").fetchone()
+    with snapshot_connection(raw, read_only=True) as db:
+        begin_sqlite_transaction(db)
+        metadata = Table("metadata", MetaData(), autoload_with=db)
+        db.execute(select(metadata.c.key).limit(1)).first()
         if any(
             raw.with_name(raw.name + suffix).exists()
             for suffix in ("-wal", "-shm", "-journal")
@@ -90,8 +111,8 @@ def _semester_ids(metadata: dict[str, str], key: str) -> list[int]:
     return [int(value) for value in metadata.get(key, "").split(",") if value]
 
 
-def _write_manifest(staged: Path, db: sqlite3.Connection) -> None:
-    metadata = dict(db.execute("SELECT key, value FROM metadata"))
+def _write_manifest(staged: Path, db: Connection, table: Table) -> None:
+    metadata = dict(db.execute(select(table.c.key, table.c.value)).all())
     snapshot = staged / SNAPSHOT_FILENAME
     compressed = staged / FULL_SNAPSHOT_FILENAME
     status_path = staged / "build-status.json"
@@ -145,12 +166,16 @@ def stage(source: Path, target: Path, *, publish: bool) -> None:
         shutil.copytree(source, staged, ignore=shutil.ignore_patterns(*ignore))
         snapshot = staged / SNAPSHOT_FILENAME
         copy_snapshot(source, snapshot, publish)
-        with closing(sqlite3.connect(snapshot)) as db:
-            if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
-                raise ValueError("Invalid SQLite snapshot")
+        with snapshot_connection(snapshot, read_only=True) as db:
+            check_snapshot_integrity(db)
+            schema = MetaData()
+            metadata = Table("metadata", schema, autoload_with=db)
+            fetches = Table("upstream_fetches", schema, autoload_with=db)
             db.execute(
-                "SELECT key, id FROM metadata CROSS JOIN upstream_fetches LIMIT 1"
-            )
+                select(metadata.c.key, fetches.c.id)
+                .select_from(metadata.join(fetches, true()))
+                .limit(1)
+            ).first()
             if publish:
                 with (
                     snapshot.open("rb") as raw,
@@ -160,9 +185,10 @@ def stage(source: Path, target: Path, *, publish: bool) -> None:
                     ) as archive,
                 ):
                     shutil.copyfileobj(raw, archive)
-                _write_manifest(staged, db)
-                compact(db)
+                _write_manifest(staged, db, metadata)
         if publish:
+            with snapshot_connection(snapshot, foreign_keys=False) as db:
+                compact(db)
             (staged / ".nojekyll").touch()
             total = sum(
                 path.stat().st_size for path in staged.rglob("*") if path.is_file()

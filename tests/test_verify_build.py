@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from src.sqlite_backend import open_engine, sqlite_driver
 from tests.fixtures.catalog_cache import seed_catalog_cache
 from tools.verify_build import (
     BUILDER_NAMES,
@@ -22,9 +23,11 @@ class BuildVerificationTest(unittest.TestCase):
         subprocess.run([sys.executable, "tools/verify_build.py", "--help"], check=True)
 
     def test_section_coverage_matches_each_semester(self) -> None:
-        db = sqlite3.connect(":memory:")
-        self.addCleanup(db.close)
-        db.executescript("""
+        engine = open_engine(":memory:")
+        self.addCleanup(engine.dispose)
+        db = self.enterContext(engine.connect())
+        driver = sqlite_driver(db)
+        driver.executescript("""
             CREATE TABLE metadata(key TEXT, value TEXT);
             CREATE TABLE catalog_teach_lesson_infos(semester_id TEXT);
             INSERT INTO metadata VALUES
@@ -36,7 +39,7 @@ class BuildVerificationTest(unittest.TestCase):
             "INSERT INTO catalog_teach_lesson_infos VALUES ('2')",
             "DELETE FROM catalog_teach_lesson_infos",
         ):
-            db.execute(sql)
+            db.exec_driver_sql(sql)
             with self.assertRaises(BuildVerificationError):
                 _verify_section_counts(db)
 

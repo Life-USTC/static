@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
+from sqlalchemy import Column, Index, Integer, Text, delete, select
 
 from src.batch import fetch_in_batches
 from src.http import RequestSession
@@ -178,15 +179,29 @@ _DEPARTMENT_GROUP_LABELS = {
 
 # Columns after the common fetch and position fields, in insertion order.
 _COLUMNS = {
-    CATALOG_GROUP_ENTRIES: "route_key TEXT, route_position INTEGER, "
-    "source_position INTEGER, name_cn TEXT, name_en TEXT",
-    CATALOG_GROUP_ENDPOINTS: "payload_json TEXT",
-    CATALOG_GROUPS: "group_path_json TEXT, parent_group_path_json TEXT, "
-    "group_key TEXT, "
-    "group_kind TEXT, group_position INTEGER, member_count INTEGER, "
-    "display_label_cn TEXT",
-    CATALOG_GROUP_MEMBERS: "group_path_json TEXT, course_code TEXT, "
-    "member_position INTEGER, payload_json TEXT",
+    CATALOG_GROUP_ENTRIES: {
+        "route_key": Text,
+        "route_position": Integer,
+        "source_position": Integer,
+        "name_cn": Text,
+        "name_en": Text,
+    },
+    CATALOG_GROUP_ENDPOINTS: {"payload_json": Text},
+    CATALOG_GROUPS: {
+        "group_path_json": Text,
+        "parent_group_path_json": Text,
+        "group_key": Text,
+        "group_kind": Text,
+        "group_position": Integer,
+        "member_count": Integer,
+        "display_label_cn": Text,
+    },
+    CATALOG_GROUP_MEMBERS: {
+        "group_path_json": Text,
+        "course_code": Text,
+        "member_position": Integer,
+        "payload_json": Text,
+    },
 }
 
 
@@ -237,32 +252,33 @@ def _requires_confirmation(store: SQLiteModelStore, sources: dict) -> bool:
     current = {
         (kind, id_, row[0]) for (kind, id_), rows in sources.items() for row in rows
     }
-    previous = store.conn.execute(
-        f"SELECT source_kind, source_id, route_key FROM {CATALOG_GROUP_ENTRIES}"
+    entries = store.table(CATALOG_GROUP_ENTRIES)
+    previous = store.session.execute(
+        select(entries.c.source_kind, entries.c.source_id, entries.c.route_key)
     )
     return any(link not in current for link in previous)
 
 
 def _persist(store: SQLiteModelStore, registry_url: str, snapshots: list) -> None:
-    conn = store.conn
-    with conn:
+    db = store.session
+    with store.transaction():
         inserts = []
-        for table, fields in _COLUMNS.items():
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {table} ("
-                "store_id INTEGER PRIMARY KEY AUTOINCREMENT, "
-                "fetch_id INTEGER NOT NULL, "
-                "position INTEGER NOT NULL, source_kind TEXT, "
-                f"source_id TEXT, {fields})"
+        for name, fields in _COLUMNS.items():
+            table = store.register_table(
+                name,
+                Column("store_id", Integer, primary_key=True, nullable=True),
+                Column("fetch_id", Integer, nullable=False),
+                Column("position", Integer, nullable=False),
+                Column("source_kind", Text),
+                Column("source_id", Text),
+                *(Column(field, type_) for field, type_ in fields.items()),
+                sqlite_autoincrement=True,
             )
-            extra = [field.strip().split()[0] for field in fields.split(",")]
-            columns = ", ".join(
-                ("fetch_id", "position", "source_kind", "source_id", *extra)
-            )
-            parameters = ", ".join("?" for _ in range(4 + len(extra)))
-            inserts.append(f"INSERT INTO {table} ({columns}) VALUES ({parameters})")
-            conn.execute(f"DELETE FROM {table}")
-        conn.execute("DELETE FROM upstream_fetches WHERE source = ?", (CATALOG_GROUPS,))
+            columns = ("fetch_id", "position", "source_kind", "source_id", *fields)
+            inserts.append((table.insert(), columns))
+            db.execute(delete(table))
+        fetches = store.table("upstream_fetches")
+        db.execute(delete(fetches).where(fetches.c.source == CATALOG_GROUPS))
         for (kind, id_), url, rows in snapshots:
             fetch_id = store.record_fetch(
                 source=CATALOG_GROUPS,
@@ -270,21 +286,25 @@ def _persist(store: SQLiteModelStore, registry_url: str, snapshots: list) -> Non
                 url=url,
                 context={"source_kind": kind, "source_id": id_},
             )
-            for sql, records in zip(inserts, rows, strict=True):
-                data = (
-                    (fetch_id, position, kind, id_, *row)
+            for (statement, columns), records in zip(inserts, rows, strict=True):
+                data = [
+                    dict(
+                        zip(columns, (fetch_id, position, kind, id_, *row), strict=True)
+                    )
                     for position, row in enumerate(records)
-                )
-                conn.executemany(sql, data)
-        table = CATALOG_GROUP_MEMBERS
-        conn.execute(
-            f"CREATE INDEX IF NOT EXISTS {table}_course_code_idx "
-            f"ON {table}(course_code)"
+                ]
+                if data:
+                    db.execute(statement, data)
+        members = store.table(CATALOG_GROUP_MEMBERS)
+        Index(f"{members.name}_course_code_idx", members.c.course_code).create(
+            db.connection(), checkfirst=True
         )
-        conn.execute(
-            f"CREATE INDEX IF NOT EXISTS {table}_source_path_idx "
-            f"ON {table}(source_kind, source_id, group_path_json)"
-        )
+        Index(
+            f"{members.name}_source_path_idx",
+            members.c.source_kind,
+            members.c.source_id,
+            members.c.group_path_json,
+        ).create(db.connection(), checkfirst=True)
         store.update_table_counts(_COLUMNS)
         store.put_metadata({f"{CATALOG_GROUPS}_registry_source": registry_url})
 

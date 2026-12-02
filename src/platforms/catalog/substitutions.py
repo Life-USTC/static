@@ -24,7 +24,7 @@ async def refresh_course_substitutions(
 
     # Distinct rule IDs can describe the same course sets. Keep every source
     # record and both sides, including reverse rules, with their original order.
-    with store.conn:
+    with store.transaction():
         store.delete_source_fetches(CATALOG_COURSE_SUBSTITUTES)
         count = store.store_fetched_response(
             CATALOG_COURSE_SUBSTITUTES, COURSE_SUBSTITUTES_URL, response

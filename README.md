@@ -21,14 +21,7 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 空间不推测编号，查询时仍返回楼层概览。房间边界保存在 `static/room_map_annotations.json`，
 构建时生成完整楼层图，保留周边位置供定位。
 
-更新源图时需同步检查房间编号、边界坐标和图片尺寸。`uv run python -m unittest discover -s tests -q` 检查规则与标注的楼层对应、生成图片和 5201 的高亮位置。
-
-## 代码职责
-
-- `src/platforms/`：按学校平台组织；`catalog/` 按课程、学期和培养方案细分，`jw.py`、`passport.py`、`young.py`、`bb.py` 对应各站点。
-- `src/http.py`、`src/batch.py`：共用 HTTP 请求、重试、有界并发和刷新周期。
-- `src/sqlite_store.py`、`src/guesses.py`：快照存储及推断关系。
-- `tools/`：构建检查、契约导出和 Pages 发布；不负责学校登录。
+更新源图时需同步检查房间编号、边界坐标和图片尺寸。
 
 ## 数据从哪来
 
@@ -44,9 +37,8 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 
 Young 每次构建都会完整刷新进行中和已结束活动列表，并在分页不完整或上游请求失败时保留上一份可用快照。
 
-在同一个 Young 会话中，采集器还会读取一次应用自身的部门树，仅将这两份已验证活动记录实际引用的
-`organizer` / `sponsor` 源 ID 对应的精确名称写入可选表 `young_referenced_organization_names`。
-完整树只在内存中校验，不发布父链、未引用单位、指导教师、创建者等附加字段。真实数组中的 ID 保持
+可选表 `young_referenced_organization_names` 只保存活动记录实际引用的 `organizer` / `sponsor` 源 ID
+及其对应的部门树名称，不发布父链、未引用单位、指导教师、创建者等附加字段。真实数组中的 ID 保持
 原始边界；只有上游以逗号拼接的 ID 字符串按其 CSV 约定解析，不拆分名称、不按名称配对或归并同名 ID。
 
 每行通过独立的 `upstream_fetches` 记录保留来源：固定端点、原 HTTP 响应 SHA-256、采集器观察时间和
@@ -59,8 +51,8 @@ Young 每次构建都会完整刷新进行中和已结束活动列表，并在�
 部分异常时，仅补充本次明确引用且树中精确命中的名称，不清理旧缓存。元数据中的
 `young_names_reference_complete` 和尝试状态明确标记 partial，不声称整个缓存已刷新；新命中行使用新
 真实来源，其他行仍保留旧来源。完全没有明确引用时不请求树，保留旧范围并标记未知。
-可选新名称写入失败会回滚其 savepoint，不能恢复已清理的无关名称；真正的存储、回滚或最终提交失败
-仍会阻止不安全快照发布。此表只覆盖采集记录引用范围，不声称覆盖 server 保留的所有历史活动。
+可选名称写入失败时回滚名称更新，已排除的无关名称仍保持清理状态。存储、回滚或最终提交失败会阻止发布。
+此表覆盖本次采集记录的引用范围，server 保留的历史活动可能引用其他组织。
 
 构建器失败时保留原有产物。教学班按学期提交，一个学期失败仍可使用其他学期已验证的更新。`build-status.json` 记录各构建器状态。
 旧的 curriculum JSON 端点与 upstream response cache **已停发**。
@@ -69,14 +61,13 @@ Young 每次构建都会完整刷新进行中和已结束活动列表，并在�
 
 `uv run python main.py --course-catalog` 更新全部目录资料。配置学校账号时，目录采集器共用一次登录；校内允许匿名访问时也可直接运行；也可用 `--section-semester ID` 指定一个或多个学期，用 `--catalog-relationships` 只更新分组和执行计划。完整构建自动采集这些数据。[官网接口与字段](docs/school-catalog-interfaces.md)
 
-课程与教学班详情分别保存在 `catalog_teach_course_infos` 和 `catalog_teach_lesson_infos`。课程摘要变化时立即刷新，其他课程详情每 14 天复核。教学班按学期、班号及课程 ID 校验；历史学期复用可信开课索引，名单出现分歧时回查官网。完整历史资料最多缓存 30 天，缺项每 7 天重试。
+课程与教学班详情分别保存在 `catalog_teach_course_infos` 和 `catalog_teach_lesson_infos`。课程详情和培养方案每 14 天复核，摘要变化时立即刷新。教学班按学期、班号及课程 ID 校验；历史学期复用可信开课索引，名单出现分歧时回查官网。完整历史资料最多缓存 30 天，缺项每 7 天重试。
 
 `catalog_teach_course_group_members` 支持按课程代码反查目录归属。`catalog_teach_program_courses` 保留每次出现的方案、模块路径、必修属性和建议学期。`catalog_teach_course_substitute_pool_list` 保留整组替代规则及方向。
 
 ## JW 补充资料
 
-JW 任务直接读取“全校开课查询”的学期列表，不依赖 catalog 登录或列表请求。
-每页 200 个教学班、最多两页并发，核对分页总数及唯一 ID 后，才提交该学期。
+JW 任务直接读取「全校开课查询」的学期列表，核对数据完整性后按学期提交。
 首次获取全部学期；活跃学期每天更新，已结束学期按 14 天分散复查。
 `jw_catalog_course_infos`、`jw_catalog_lesson_infos` 复用课程/教学班资料的字段格式，
 按课程 ID 去重；`jw` 子对象保留学时分项、先修关系、评分规则、授课周次、选课条件和学期日历附件等补充字段，不保存完整教师或账号对象。
@@ -85,13 +76,11 @@ server 以 catalog 为优先来源，用 JW 补缺；来源之间的身份冲突
 
 ## Blackboard 公开课程资料
 
-抓取范围写在 `blackboard-config.yaml`；每门课程从 `launcher` 页读出课程菜单，再按
-content area 递归 listContent，因此新增课程只需写一个 course id。
+在 `blackboard-config.yaml` 添加 course id 即可增加抓取课程。
 
 会话用的是站点自己的匿名入口
 `GET /webapps/login?action=guest_login&new_loc=%2Fwebapps%2Fblackboard%2Fexecute%2Flauncher%3Ftype%3DCourse%26id%3D<course_id>`，
-全程同一个 HTTP 客户端、跟随跳转、保留 cookie。不向 Blackboard 提交账号密码，
-`access_mode` 恒为 `guest_session`。校外网络网关要求认证时，复用 Patchright/CAS 完成网关认证，然后继续使用 Blackboard 访客入口。
+`access_mode` 恒为 `guest_session`。校外网络网关要求认证时，先完成网关认证，再通过 Blackboard 访客入口访问。
 
 `blackboard_contents` 保存访客可读条目的标题、纯文本说明、类型和来源页面。
 
@@ -108,38 +97,38 @@ SHA-256 与大小，不重复下载。
 
 ### 边界
 
-只抓匿名访客本来就能看到的内容。返回 401/403、跳到 `/webapps/login`、或正文是登录表单
-的资源一律记为 `access_state = "auth_required"` 并跳过，不重试、不提交凭据、不绕过任何
-权限控制。礼貌性约束同样写在配置里：单连接、请求间隔 1.5 秒、遵守 `Retry-After`、
-User-Agent 标明项目地址，并有每课程页数 / 资源数 / 单文件大小上限。
+只抓匿名访客可见的内容。返回 401/403、跳到 `/webapps/login`、或正文是登录表单
+的资源一律记为 `access_state = "auth_required"` 并跳过。请求间隔和资源大小上限见
+`blackboard-config.yaml`。
 
 ## 给贡献者
 
 日更 CD 使用 academic、jw、young、blackboard 四个 matrix 任务，各自恢复上次可用快照并独立采集。
 academic 采集 Catalog 的课程目录、考试、开课名单和培养方案，也读取 JW 课表与教室资料。
 jw 独立从教务系统的全校开课查询补充课程与教学班资料。
-汇总任务只替换对应平台的数据、重映射抓取记录 ID，统一检查 SQLite、契约与静态资源后才发布。
+快照通过 SQLite、契约与静态资源检查后才发布。
 `python main.py --platform academic` 可单独运行课程/教务任务，`--platform jw` 独立补充 JW 资料；省略该参数仍可本地完整构建。
 
 日更由 GitHub Actions（`build.yml`）驱动。Pages 发布成功后 `request-import` 通过 webhook
 触发服务端导入。跨仓触发需要在 static 仓库配置 `STATIC_IMPORT_WEBHOOK_URL` 和独立的
 `STATIC_IMPORT_WEBHOOK_SECRET`，不需要 GitHub token。发布器使用带时间戳和 delivery UUID
 的 HMAC 签名；接收端校验后持久化队列并返回 202。
-`build-status.json` 和 manifest 中的 `degraded` 表示至少一个 builder 复用了旧快照，并不阻止
-具有明确来源可用性边界的发布；应监控该状态，而不能只看 workflow 绿色。
+`build-status.json` 和 manifest 中的 `degraded` 表示本次构建存在未完成的采集任务。
+即使 workflow 成功，也应检查该状态和 manifest 中列出的不可用来源。
 本地用 `uv run ruff check .`、`uv run ruff format --check .` 和
-`uv run ty check src tools main.py` 检查采集代码；smoke 与纯逻辑测试见 `tests/`；本 README 只描述产物语义。
+`uv run ty check .` 检查代码，用
+`uv run python -m unittest discover -s tests -q` 运行测试。
 
 课程采集覆盖学校学期列表中的全部学期，不按年份截断课程或考试。已结束学期的
 课程与课表、考试分别缓存，只有对应来源完整、每份响应未满 30 天时才复用；未结束
 学期每次刷新。缺少考试缓存的旧学期会补抓考试，无需重复抓取仍新鲜的课程和课表。
-每次最多并行抓取三个学期。课程列表限时 60 秒，超时、连接/读写或远程协议错误、502/504 时，将该学期声明为
+课程列表超时、连接/读写或远程协议错误、502/504 时，将该学期声明为
 `curriculum_unavailable_semester_ids`，移除其课程、课表和猜测的局部数据，并仅保留真实
 失败来源的 `ok=0` 记录；教务课表在既有有限重试耗尽后采用同样规则。服务端应保留这些
 学期的生产数据，下一次构建重新尝试。类型校验失败、空响应或返回教学班 ID 与请求
 不一致仍会中止整个更新，保留此前产物。
 
-考试接口每学期限时 60 秒。超时、连接/读写或远程协议错误、502/504 会记录失败的 `upstream_fetches`（`ok=0`），
+考试接口超时、连接/读写或远程协议错误、502/504 会记录失败的 `upstream_fetches`（`ok=0`），
 并在 `catalog_exam_unavailable_semester_ids` 中列出，下次运行继续重试。这些学期的考试
 不可用于覆盖或删除生产记录；只有成功响应（包括空列表）才有权威性。其他 HTTP 错误、本地请求协议错误、
 非 JSON 或类型校验失败仍中止更新。`curriculum_fetch_status=partial_sources_unavailable` 明确表示
@@ -168,16 +157,6 @@ JSON，并在替换 SQLite 和 expected schema 前完成契约检查。Observed 
 coverage 或至少两个独立 fetch 的多余 optional 才会失败；incremental 单 context 仅提示。
 单次抓取也不足以证明长期 nullability；未出现的 nullable / union 分支、始终为 null 的值
 和空数组元素类型会明确写入 report 作为 warning，并保留计数供后续人工判断。
-
-课程详情和培养方案按稳定标识分散到 14 天内复查；目录新增或摘要变化仍立即获取。
-课程详情每批 100 门、最多两批并行；教务课表按教学班分块并行，认证 HTTP 连接池最多 3 条连接。
-所有批量采集共用有界任务池，按输入顺序汇总，
-失败时取消并等待其余请求退出，再由原有逻辑回滚。课程、教务和目录采集共用一次登录，
-Young 的令牌会话与 Blackboard 的匿名访客会话独立。采集器之间仍顺序提交 SQLite。
-HTTPX 负责连接与 Cookie，Tenacity 负责有界重试；Patchright 通过元素、URL 和令牌就绪
-条件推进登录，避免固定睡眠与 `networkidle` 轮询。日志使用标准 `logging` 与 Rich，
-在 GitHub Actions 中按采集器分组，输出耗时与精简异常栈，不输出异常局部变量。
-培养方案复查结果没有内容变化时，不重建展开的课程成员表。
 
 ## License & Warranty
 

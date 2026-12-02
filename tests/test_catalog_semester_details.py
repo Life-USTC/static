@@ -1,11 +1,11 @@
 import json
 import unittest
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
+from src.http import RequestSession
 from src.models.api.catalog_api_teach_lesson_infos import TeachLessonInfo
 from src.models.api.catalog_api_teach_lesson_list_for_teach import (
     TeachLessonListItem,
@@ -100,7 +100,7 @@ class SectionRefreshTest(unittest.IsolatedAsyncioTestCase):
 
     async def refresh(self, *terms):
         self.gets.clear()
-        api = SimpleNamespace(get_json=self.get, post_json=self.post)
+        api = Mock(spec=RequestSession, get_json=self.get, post_json=self.post)
         await refresh_catalog_semester_details(
             api, self.store, semester_ids=terms or None
         )

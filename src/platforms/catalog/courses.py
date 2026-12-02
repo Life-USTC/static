@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from itertools import batched
 from urllib.parse import urlencode
 
+from sqlalchemy import delete, func, select
+
 from src.batch import fetch_in_batches, refresh_due
 from src.http import RequestSession
 from src.models.api.catalog_api_teach_course_infos import TeachCourseInfosResponse
@@ -93,57 +95,64 @@ async def _details(session, requested, index):
     return receipts, absent
 
 
-def _delete_profiles(store, tables: set[str], discarded: list[int]):
+def _delete_profiles(store: SQLiteModelStore, tables: set[str], discarded: list[int]):
     if not discarded:
         return
     # Remove descendants before deleting the selected profiles, without touching
     # other courses that share their original fetch receipt.
     root = CATALOG_COURSE_INFOS
-    ids = json.dumps(discarded)
-    filters = {root: "store_id IN (SELECT value FROM json_each(?))"}
+    profiles = store.table(root)
+    ids = func.json_each(json.dumps(discarded)).table_valued("value")
+    filters = {root: profiles.c.store_id.in_(select(ids.c.value))}
     for child in sorted(tables, key=len):
         parents = [parent for parent in filters if child.startswith(parent + "_")]
         if parents:
             parent = max(parents, key=len)
-            filters[child] = (
-                f'parent_store_id IN (SELECT store_id FROM "{parent}" '
-                f"WHERE {filters[parent]})"
+            parent_table = store.table(parent)
+            child_table = store.table(child)
+            filters[child] = child_table.c.parent_store_id.in_(
+                select(parent_table.c.store_id).where(filters[parent])
             )
     # Resolve child filters before deleting their ancestors.
-    for table, scope in reversed(filters.items()):
-        store.conn.execute(f'DELETE FROM "{table}" WHERE {scope}', (ids,))
-    orphaned = [
-        id_
-        for (id_,) in store.conn.execute(
-            "SELECT id FROM upstream_fetches WHERE source = ? "
-            f"AND id NOT IN (SELECT fetch_id FROM {root})",
-            (root,),
+    for name, scope in reversed(filters.items()):
+        store.session.execute(delete(store.table(name)).where(scope))
+    fetches = store.table("upstream_fetches")
+    orphaned = list(
+        store.session.scalars(
+            select(fetches.c.id).where(
+                fetches.c.source == root,
+                fetches.c.id.not_in(select(profiles.c.fetch_id)),
+            )
         )
-    ]
+    )
     store.delete_fetches(orphaned)
 
 
 async def refresh_course_catalog(
     session: RequestSession, store: SQLiteModelStore
 ) -> None:
-    db = store.conn
-    tables = {
-        name
-        for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-    }
+    db = store.session
+    tables = set(store._tables_with_column("store_id"))
     searches, profiles = CATALOG_COURSE_SEARCH, CATALOG_COURSE_INFOS
     previous = {}
     if searches in tables:
-        previous = dict(db.execute(f"SELECT number, payload_json FROM {searches}"))
+        search = store.table(searches)
+        previous = dict(
+            db.execute(select(search.c.number, search.c.payload_json)).all()
+        )
     saved = {}
     if profiles in tables:
+        profile = store.table(profiles)
+        fetches = store.table("upstream_fetches")
         rows = db.execute(
-            f"SELECT d.code, d.store_id, f.fetched_at FROM {profiles} d "
-            "JOIN upstream_fetches f ON f.id = d.fetch_id ORDER BY d.fetch_id"
+            select(profile.c.code, profile.c.store_id, fetches.c.fetched_at)
+            .join(fetches, fetches.c.id == profile.c.fetch_id)
+            .order_by(profile.c.fetch_id)
         )
         saved = {code: (id_, fetched) for code, id_, fetched in rows}
-    row = db.execute("SELECT value FROM metadata WHERE key = ?", (ABSENT,)).fetchone()
-    absent = json.loads(row[0]) if row else {}
+    metadata = store.table("metadata")
+    raw_absent = db.scalar(select(metadata.c.value).where(metadata.c.key == ABSENT))
+    absent = json.loads(raw_absent) if raw_absent is not None else {}
 
     index = await _search(session)
     if not index:
@@ -173,7 +182,7 @@ async def refresh_course_catalog(
     if count + len(absent) != len(index):
         raise RuntimeError("Public course catalogue reconciliation failed")
 
-    with db:
+    with store.transaction():
         store.register_response_model(
             table_name=profiles, response_model=TeachCourseInfosResponse
         )

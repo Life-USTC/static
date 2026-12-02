@@ -188,7 +188,7 @@ async def _main() -> None:
     async def run_catalog(refresh):
         session = await school_session()
         database = SQLiteModelStore(build_dir / SNAPSHOT_FILENAME, reset=False)
-        with closing(database), database.conn:
+        with closing(database), database.transaction():
             await refresh(session, database)
 
     builders: list[tuple[str, Callable[[], Awaitable[None]], tuple[Path, ...]]] = []

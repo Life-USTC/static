@@ -1,12 +1,22 @@
 import json
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
+
+from src.http import RequestSession
 from src.models.api.catalog_api_teach_course_infos import TeachCourseInfo
-from src.platforms.catalog.courses import COURSE_SEARCH_URL, refresh_course_catalog
+from src.platforms.catalog.courses import (
+    COURSE_INFOS_URL,
+    COURSE_SEARCH_URL,
+    refresh_course_catalog,
+)
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import CATALOG_COURSE_INFOS as TABLE
 
@@ -22,6 +32,61 @@ def profile(code):
     return dict.fromkeys(field.alias or name for name, field in fields.items()) | dict(
         id=17, code=code, valid=True, name={"cn": "样例", "en": None}
     )
+
+
+class PublicCourseFixtureTest(unittest.IsolatedAsyncioTestCase):
+    async def test_captured_catalog_responses_are_persisted_to_sqlite(self):
+        # One unchanged search row and its detail from the 2026-11-20 snapshot.
+        path = Path(__file__).parent / "fixtures/catalog/public_course_mpad6452p.json"
+        fixture = json.loads(path.read_text(encoding="utf-8"))
+        requests = []
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            route = (request.method, str(request.url))
+            requests.append(route)
+            if route == ("GET", COURSE_SEARCH_URL):
+                return httpx.Response(200, json=fixture["search"])
+            self.assertEqual(route, ("POST", COURSE_INFOS_URL))
+            self.assertEqual(json.loads(request.content), {"codes": ["MPAD6452P"]})
+            return httpx.Response(200, json=fixture["infos"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "catalog.sqlite"
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(upstream)
+            ) as client:
+                with closing(SQLiteModelStore(snapshot)) as store:
+                    await refresh_course_catalog(
+                        RequestSession(client=client, page=None), store
+                    )
+            with closing(sqlite3.connect(snapshot)) as db:
+                rows = db.execute(
+                    f"""
+                    SELECT course.id, course.code, course.credit, names.cn, names.en,
+                           fetch.method, fetch.url, fetch.context
+                    FROM {TABLE} AS course
+                    JOIN {TABLE}_name AS names ON names.parent_store_id=course.store_id
+                    JOIN upstream_fetches AS fetch ON fetch.id=course.fetch_id
+                    """
+                ).fetchall()
+                self.assertEqual(
+                    rows,
+                    [
+                        (
+                            144645,
+                            "MPAD6452P",
+                            1.5,
+                            "专题讲座与研讨",
+                            "Lectures and Seminars",
+                            "POST",
+                            COURSE_INFOS_URL,
+                            "requested=1&returned=1",
+                        )
+                    ],
+                )
+        self.assertEqual(
+            requests, [("GET", COURSE_SEARCH_URL), ("POST", COURSE_INFOS_URL)]
+        )
 
 
 class CourseCatalogTest(unittest.IsolatedAsyncioTestCase):
@@ -64,7 +129,8 @@ class CourseCatalogTest(unittest.IsolatedAsyncioTestCase):
     async def refresh(self):
         self.requests.clear()
         await refresh_course_catalog(
-            SimpleNamespace(get_json=self.get, post_json=self.post), self.store
+            Mock(spec=RequestSession, get_json=self.get, post_json=self.post),
+            self.store,
         )
 
     def saved(self):

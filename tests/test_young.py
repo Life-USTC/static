@@ -2,15 +2,17 @@ import asyncio
 import copy
 import hashlib
 import json
-import sqlite3
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from sqlalchemy.exc import IntegrityError
+
 from main import _run_builders
+from src.http import RequestSession
 from src.platforms.young import (
     SNAPSHOT_FILENAME,
     YOUNG_ACTIVE_ENDPOINT,
@@ -128,30 +130,25 @@ class YoungEventStoreTest(unittest.TestCase):
 
 class YoungEventFetchTest(unittest.IsolatedAsyncioTestCase):
     async def test_fetches_pages_until_all_records_are_loaded(self) -> None:
-        class FakeSession:
-            def __init__(self) -> None:
-                self.urls: list[str] = []
+        requested_pages = []
 
-            async def get_json(self, url: str):
-                self.urls.append(url)
-                params = parse_qs(urlsplit(url).query)
-                page_no = int(params["pageNo"][0])
-                records = [{"id": "1"}, {"id": "2"}] if page_no == 1 else [{"id": "3"}]
-                return {
-                    "success": True,
-                    "result": {
-                        "records": records,
-                        "total": 3,
-                        "size": 2,
-                        "current": page_no,
-                        "pages": 2,
-                    },
-                }
-
-        session = FakeSession()
+        async def get_json(url: str):
+            page_no = int(parse_qs(urlsplit(url).query)["pageNo"][0])
+            requested_pages.append(page_no)
+            records = [{"id": "1"}, {"id": "2"}] if page_no == 1 else [{"id": "3"}]
+            return {
+                "success": True,
+                "result": {
+                    "records": records,
+                    "total": 3,
+                    "size": 2,
+                    "current": page_no,
+                    "pages": 2,
+                },
+            }
 
         payload = await _fetch_young_event_list(
-            session,  # type: ignore[arg-type]
+            Mock(spec=RequestSession, get_json=get_json),
             endpoint="/mobile/item/endList",
             page_size=2,
         )
@@ -160,10 +157,7 @@ class YoungEventFetchTest(unittest.IsolatedAsyncioTestCase):
             [record["id"] for record in payload["result"]["records"]],
             ["1", "2", "3"],
         )
-        self.assertEqual(
-            [parse_qs(urlsplit(url).query)["pageNo"][0] for url in session.urls],
-            ["1", "2"],
-        )
+        self.assertEqual(requested_pages, [1, 2])
 
     async def test_rejects_a_page_that_ends_before_total(self) -> None:
         session = FakeYoungSession(
@@ -532,7 +526,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_real_helper_contract_hashes_original_http_bytes(self):
         page = FakeTreePage()
-        session = FakeYoungSession({}, page=page)
+        session = Mock(spec=RequestSession, page=page, timeout_ms=1_000)
         observation = await _fetch_young_referenced_names(session, {"one", "two"})
         self.assertEqual(observation.names, {"one": "Same name", "two": "Same name"})
         self.assertEqual(
@@ -737,6 +731,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
             opaque = "opaque,'\\,Ａ"
+            page = FakeTreePage()
             session = FakeYoungSession(
                 {
                     YOUNG_ACTIVE_ENDPOINT: [
@@ -752,7 +747,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                     ],
                     YOUNG_ENDED_ENDPOINT: [_payload([])],
                 },
-                page=FakeTreePage(),
+                page=page,
             )
             with (
                 patch("src.platforms.young.BUILD_DIR", build),
@@ -798,7 +793,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                 metadata = _names_metadata(store)
                 self.assertEqual(
                     metadata["young_names_response_sha256"],
-                    hashlib.sha256(session.page.raw).hexdigest(),
+                    hashlib.sha256(page.raw).hexdigest(),
                 )
                 self.assertEqual(metadata["young_names_last_attempt"], "ok")
                 accepted = dict(metadata)
@@ -864,6 +859,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                         "fetch_failed",
                     )
                     if cached:
+                        assert before is not None
                         self.assertEqual(_names_rows(store), [before["one"]])
                         self.assertEqual(
                             _names_metadata(store)["young_names_observed_at"],
@@ -905,7 +901,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                 patch("src.platforms.young.BUILD_DIR", build),
                 patch("src.platforms.young.USTCSession", lambda **_: session),
                 patch("src.platforms.young._prepare_young_session", new=AsyncMock()),
-                self.assertRaisesRegex(sqlite3.IntegrityError, "storage rejection"),
+                self.assertRaisesRegex(IntegrityError, "storage rejection"),
             ):
                 await make_young_events()
             self.assertEqual(snapshot.read_bytes(), original)

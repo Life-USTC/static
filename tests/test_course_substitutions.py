@@ -1,7 +1,8 @@
 import json
-import sqlite3
 import unittest
 from unittest.mock import AsyncMock
+
+from sqlalchemy.exc import IntegrityError
 
 from src.models.api.catalog_api_teach_course_substitutes import (
     CATALOG_COURSE_SUBSTITUTES as TABLE,
@@ -49,7 +50,7 @@ class CourseSubstitutionsTest(unittest.IsolatedAsyncioTestCase):
         for rules, error in (
             ([], ValueError),
             ([rule, rule], ValueError),
-            ([rule], sqlite3.IntegrityError),
+            ([rule], IntegrityError),
         ):
             with self.assertRaises(error):
                 await refresh(rules)

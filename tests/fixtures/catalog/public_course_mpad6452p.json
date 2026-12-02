@@ -1,0 +1,44 @@
+{
+  "search": [
+    {
+      "number": "MPAD6452P",
+      "name": "专题讲座与研讨",
+      "ename": "Lectures and Seminars",
+      "valid": true,
+      "lastTerm": "2023年秋季学期",
+      "dept": "MPA中心1"
+    }
+  ],
+  "infos": [
+    {
+      "id": 144645,
+      "code": "MPAD6452P",
+      "courseType": "理论课",
+      "dept": "MPA中心1",
+      "credit": 1.5,
+      "hour": 30,
+      "grading": "百分制",
+      "examType": "笔试（闭卷）",
+      "lang": "中文",
+      "textbook": null,
+      "ref": null,
+      "lastTerm": "2023年秋季学期",
+      "valid": true,
+      "discipline": "BADM工商管理",
+      "courseCategory": "研究生课程",
+      "courseClassify": null,
+      "sem": "秋",
+      "preq": "",
+      "syllabus": null,
+      "textbooks": [],
+      "name": {
+        "cn": "专题讲座与研讨",
+        "en": "Lectures and Seminars"
+      },
+      "desc": {
+        "cn": null,
+        "en": null
+      }
+    }
+  ]
+}

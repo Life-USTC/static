@@ -3,13 +3,33 @@
 import argparse
 import json
 import shutil
-import sqlite3
-from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
-from src.sqlite_store import SCHEMA_VERSION, SNAPSHOT_FILENAME, _quote_identifier
+from sqlalchemy import (
+    Column,
+    Connection,
+    Integer,
+    MetaData,
+    Table,
+    delete,
+    func,
+    inspect,
+    or_,
+    select,
+    update,
+)
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.schema import BLANK_SCHEMA, CreateIndex, CreateTable
+
+from src.sqlite_backend import sqlite_driver
+from src.sqlite_store import SCHEMA_VERSION, SNAPSHOT_FILENAME
 from tools.snapshot_health import build_health
+from tools.sqlite_file import (
+    attach_snapshot,
+    check_foreign_keys,
+    snapshot_connection,
+)
 
 PLATFORMS = ("academic", "jw", "young", "blackboard")
 
@@ -27,81 +47,103 @@ def owner(name: str) -> str:
     )
 
 
-def copy_platform(source: Path, target: Path, platform: str) -> None:
-    with closing(sqlite3.connect(target)) as db:
-        db.execute("ATTACH DATABASE ? AS incoming", (str(source),))
-        db.create_function("owned", 1, lambda name: owner(name) == platform)
-        version = db.execute(
-            "SELECT value FROM incoming.metadata WHERE key='schema_version'"
-        ).fetchone()
-        if version != (str(SCHEMA_VERSION),):
-            raise ValueError("Incompatible platform snapshot schema")
-        with db:
-            tables = db.execute(
-                "SELECT name, sql FROM incoming.sqlite_schema "
-                "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            ).fetchall()
-            for name, sql in tables:
-                if name in ("metadata", "upstream_fetches") or owner(name) == platform:
-                    db.execute(
-                        sql.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)
-                    )
-            offset = db.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM upstream_fetches"
-            ).fetchone()[0]
-            db.execute(
-                "CREATE TEMP TABLE fetch_map AS SELECT id AS old, "
-                "? + row_number() OVER (ORDER BY id) AS new "
-                "FROM incoming.upstream_fetches WHERE owned(source)",
-                (offset,),
+def _register_owner(db: Connection) -> None:
+    sqlite_driver(db).create_function("snapshot_owner", 1, owner)
+
+
+def _copy_rows(
+    db: Connection, source: Table, target: Table, fetch_map: Table, platform: str
+) -> None:
+    columns = []
+    for column in source.columns:
+        is_fetch_id = column.name == "fetch_id" or (
+            source.name == "upstream_fetches" and column.name == "id"
+        )
+        columns.append(
+            select(fetch_map.c.new)
+            .where(fetch_map.c.old == column)
+            .correlate(source)
+            .scalar_subquery()
+            if is_fetch_id
+            else column
+        )
+    records = select(*columns).select_from(source)
+    if source.name == "upstream_fetches":
+        records = records.where(func.snapshot_owner(source.c.source) == platform)
+    elif source.name == "metadata":
+        records = records.where(
+            or_(
+                func.snapshot_owner(source.c.key) == platform,
+                source.c.key == "schema_version",
             )
-            db.execute("CREATE UNIQUE INDEX fetch_map_old ON fetch_map(old)")
-            for name, _ in tables:
-                if (
-                    name not in ("metadata", "upstream_fetches")
-                    and owner(name) != platform
-                ):
-                    continue
-                columns = [
-                    row[1]
-                    for row in db.execute(
-                        f"PRAGMA incoming.table_info({_quote_identifier(name)})"
-                    )
-                ]
-                expressions = [
-                    f"(SELECT new FROM fetch_map WHERE old={_quote_identifier(column)})"
-                    if column == "fetch_id"
-                    or (name == "upstream_fetches" and column == "id")
-                    else _quote_identifier(column)
-                    for column in columns
-                ]
-                where = (
-                    " WHERE owned(source)"
-                    if name == "upstream_fetches"
-                    else " WHERE owned(key) OR key='schema_version'"
-                    if name == "metadata"
-                    else ""
-                )
-                db.execute(
-                    f"INSERT OR REPLACE INTO {_quote_identifier(name)} "
-                    f"({', '.join(map(_quote_identifier, columns))}) "
-                    f"SELECT {', '.join(expressions)} "
-                    f"FROM incoming.{_quote_identifier(name)}{where}"
-                )
-            for name, sql in db.execute(
-                "SELECT tbl_name, sql FROM incoming.sqlite_schema "
-                "WHERE type='index' AND sql IS NOT NULL"
-            ):
-                if owner(name) == platform:
-                    db.execute(
-                        sql.replace(
-                            "CREATE INDEX", "CREATE INDEX IF NOT EXISTS", 1
-                        ).replace(
-                            "CREATE UNIQUE INDEX",
-                            "CREATE UNIQUE INDEX IF NOT EXISTS",
-                            1,
-                        )
-                    )
+        )
+    db.execute(
+        insert(target)
+        .prefix_with("OR REPLACE", dialect="sqlite")
+        .from_select([column.name for column in source.columns], records)
+    )
+
+
+def copy_platform(source: Path, target: Path, platform: str) -> None:
+    with snapshot_connection(target, foreign_keys=False) as db, db.begin():
+        attach_snapshot(db, source)
+        _register_owner(db)
+        source_schema = MetaData()
+        names = [
+            name
+            for name in inspect(db).get_table_names(schema="incoming")
+            if name in {"metadata", "upstream_fetches"} or owner(name) == platform
+        ]
+        source_schema.reflect(bind=db, schema="incoming", only=names)
+        metadata = source_schema.tables["incoming.metadata"]
+        version = db.scalar(
+            select(metadata.c.value).where(metadata.c.key == "schema_version")
+        )
+        if version != str(SCHEMA_VERSION):
+            raise ValueError("Incompatible platform snapshot schema")
+
+        target_schema = MetaData()
+        tables = [source_schema.tables[f"incoming.{name}"] for name in names]
+        for table in tables:
+            created = table.to_metadata(
+                target_schema,
+                schema=None,
+                referred_schema_fn=lambda *_: BLANK_SCHEMA,
+            )
+            # The schema's synthetic row IDs use AUTOINCREMENT. SQLite reflection
+            # does not recover that option from the original table.
+            if created.name == "upstream_fetches" or list(
+                created.primary_key.columns.keys()
+            ) == ["store_id"]:
+                created.dialect_options["sqlite"]["autoincrement"] = True
+        for created in target_schema.tables.values():
+            db.execute(CreateTable(created, if_not_exists=True))
+
+        fetches = source_schema.tables["incoming.upstream_fetches"]
+        target_fetches = target_schema.tables[fetches.name]
+        offset = db.scalar(select(func.coalesce(func.max(target_fetches.c.id), 0)))
+        fetch_map = Table(
+            "fetch_map",
+            MetaData(),
+            Column("old", Integer, primary_key=True),
+            Column("new", Integer, nullable=False),
+            prefixes=["TEMPORARY"],
+        )
+        fetch_map.create(db)
+        db.execute(
+            insert(fetch_map).from_select(
+                ["old", "new"],
+                select(
+                    fetches.c.id, offset + func.row_number().over(order_by=fetches.c.id)
+                ).where(func.snapshot_owner(fetches.c.source) == platform),
+            )
+        )
+        for table in tables:
+            created = target_schema.tables[table.name]
+            _copy_rows(db, table, created, fetch_map, platform)
+            if owner(created.name) == platform:
+                for index in created.indexes:
+                    db.execute(CreateIndex(index, if_not_exists=True))
 
 
 def extract(build: Path, output: Path, platform: str) -> None:
@@ -130,16 +172,26 @@ def merge(parts: Path, build: Path) -> None:
     if snapshot.exists():
         raise ValueError("Assembly requires a fresh output directory")
     shutil.copyfile(academic / SNAPSHOT_FILENAME, snapshot)
-    with closing(sqlite3.connect(snapshot)) as db, db:
-        for (name,) in db.execute(
-            "SELECT name FROM sqlite_schema "
-            "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        ).fetchall():
-            if owner(name) != "academic":
-                db.execute(f"DROP TABLE {_quote_identifier(name)}")
-        db.create_function("other_platform", 1, lambda name: owner(name) != "academic")
-        db.execute("DELETE FROM upstream_fetches WHERE other_platform(source)")
-        db.execute("DELETE FROM metadata WHERE other_platform(key)")
+    with snapshot_connection(snapshot, foreign_keys=False) as db, db.begin():
+        schema = MetaData()
+        schema.reflect(bind=db)
+        schema.drop_all(
+            db,
+            tables=[
+                table
+                for table in schema.tables.values()
+                if owner(table.name) != "academic"
+            ],
+        )
+        _register_owner(db)
+        fetches = schema.tables["upstream_fetches"]
+        metadata = schema.tables["metadata"]
+        db.execute(
+            delete(fetches).where(func.snapshot_owner(fetches.c.source) != "academic")
+        )
+        db.execute(
+            delete(metadata).where(func.snapshot_owner(metadata.c.key) != "academic")
+        )
     builders = {}
     for platform in PLATFORMS:
         part = parts / f"static-{platform}"
@@ -148,12 +200,13 @@ def merge(parts: Path, build: Path) -> None:
         )
         if platform != "academic":
             copy_platform(part / SNAPSHOT_FILENAME, snapshot, platform)
-    with closing(sqlite3.connect(snapshot)) as db, db:
-        if db.execute("PRAGMA foreign_key_check").fetchone():
-            raise ValueError("Merged platform snapshot has broken references")
+    with snapshot_connection(snapshot) as db, db.begin():
+        check_foreign_keys(db, "Merged platform snapshot has broken references")
+        metadata = Table("metadata", MetaData(), autoload_with=db)
         db.execute(
-            "UPDATE metadata SET value=? WHERE key='generated_at'",
-            (datetime.now(UTC).isoformat(),),
+            update(metadata)
+            .where(metadata.c.key == "generated_at")
+            .values(value=datetime.now(UTC).isoformat())
         )
     for name in ("schemas", "life-ustc-static-guesses.sqlite"):
         source = academic / name

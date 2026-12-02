@@ -6,13 +6,16 @@ import json
 import logging
 import os
 import shutil
-import sqlite3
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
+
+from sqlalchemy import Column, ForeignKey, Integer, Text, bindparam, delete, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.batch import fetch_in_batches
 from src.http import RequestSession
@@ -190,24 +193,25 @@ def _refresh_young_referenced_names(
             "references_unknown",
         )
         return
-    store.conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS young_referenced_organization_names (
-          id TEXT PRIMARY KEY, title TEXT NOT NULL,
-          fetch_id INTEGER NOT NULL REFERENCES upstream_fetches(id)
-        )
-        """
+    names = store.register_table(
+        YOUNG_NAMES_SOURCE,
+        Column("id", Text, primary_key=True, nullable=True),
+        Column("title", Text, nullable=False),
+        Column("fetch_id", Integer, ForeignKey("upstream_fetches.id"), nullable=False),
     )
     # Complete reference scope is enforced outside the optional fresh-observation
     # savepoint. Partial scope can add positives, never prune the previous cohort.
     if complete:
-        previous = store.conn.execute(
-            "SELECT id FROM young_referenced_organization_names"
-        ).fetchall()
-        store.conn.executemany(
-            "DELETE FROM young_referenced_organization_names WHERE id = ?",
-            ((row[0],) for row in previous if row[0] not in references),
-        )
+        previous = store.session.scalars(select(names.c.id))
+        obsolete = [
+            {"old_id": identifier}
+            for identifier in previous
+            if identifier not in references
+        ]
+        if obsolete:
+            store.session.execute(
+                delete(names).where(names.c.id == bindparam("old_id")), obsolete
+            )
     cohort = json.dumps(sorted(references), ensure_ascii=False, separators=(",", ":"))
     store.put_metadata(
         {
@@ -218,59 +222,63 @@ def _refresh_young_referenced_names(
     )
     fresh_matched = 0
     if observation is not None:
-        store.conn.execute("SAVEPOINT young_referenced_names_refresh")
         try:
-            if not observation.names.keys() <= references:
-                raise ValueError("Young organization names exceed the reference scope")
-            fetch_id = store.record_fetch(
-                source=YOUNG_NAMES_SOURCE,
-                method="GET",
-                url=YOUNG_API_BASE + YOUNG_TREE_ENDPOINT,
-                context={
-                    "response_sha256": observation.response_sha256,
-                    "observed_at": observation.observed_at,
-                    "scope": YOUNG_NAMES_SCOPE,
-                },
-            )
-            store.conn.executemany(
-                """
-                INSERT INTO young_referenced_organization_names(id,title,fetch_id)
-                VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET
-                  title=excluded.title, fetch_id=excluded.fetch_id
-                """,
-                ((key, title, fetch_id) for key, title in observation.names.items()),
-            )
-            # Unmatched but still-referenced cached rows keep their original
-            # title/fetch. Only genuinely orphaned directory fetches are removed.
-            orphan_fetches = [
-                row[0]
-                for row in store.conn.execute(
-                    """
-                    SELECT id FROM upstream_fetches WHERE source = ? AND id != ?
-                      AND id NOT IN (
-                        SELECT fetch_id FROM young_referenced_organization_names
-                      )
-                    """,
-                    (YOUNG_NAMES_SOURCE, fetch_id),
+            with store.savepoint():
+                if not observation.names.keys() <= references:
+                    raise ValueError(
+                        "Young organization names exceed the reference scope"
+                    )
+                fetch_id = store.record_fetch(
+                    source=YOUNG_NAMES_SOURCE,
+                    method="GET",
+                    url=YOUNG_API_BASE + YOUNG_TREE_ENDPOINT,
+                    context={
+                        "response_sha256": observation.response_sha256,
+                        "observed_at": observation.observed_at,
+                        "scope": YOUNG_NAMES_SCOPE,
+                    },
                 )
-            ]
-            store.delete_fetches(orphan_fetches)
-            store.put_metadata(
-                {
-                    "young_names_response_sha256": observation.response_sha256,
-                    "young_names_observed_at": observation.observed_at,
-                    "young_names_scope": YOUNG_NAMES_SCOPE,
-                }
-            )
-        except Exception as error:
-            store.conn.execute("ROLLBACK TO young_referenced_names_refresh")
-            store.conn.execute("RELEASE young_referenced_names_refresh")
-            if isinstance(error, sqlite3.Error):
-                raise
+                if observation.names:
+                    statement = sqlite_insert(names)
+                    store.session.execute(
+                        statement.on_conflict_do_update(
+                            index_elements=[names.c.id],
+                            set_={
+                                "title": statement.excluded.title,
+                                "fetch_id": statement.excluded.fetch_id,
+                            },
+                        ),
+                        [
+                            {"id": key, "title": title, "fetch_id": fetch_id}
+                            for key, title in observation.names.items()
+                        ],
+                    )
+                # Unmatched but still-referenced cached rows keep their original
+                # title/fetch. Only genuinely orphaned directory fetches are removed.
+                fetches = store.table("upstream_fetches")
+                orphan_fetches = list(
+                    store.session.scalars(
+                        select(fetches.c.id).where(
+                            fetches.c.source == YOUNG_NAMES_SOURCE,
+                            fetches.c.id != fetch_id,
+                            fetches.c.id.not_in(select(names.c.fetch_id)),
+                        )
+                    )
+                )
+                store.delete_fetches(orphan_fetches)
+                store.put_metadata(
+                    {
+                        "young_names_response_sha256": observation.response_sha256,
+                        "young_names_observed_at": observation.observed_at,
+                        "young_names_scope": YOUNG_NAMES_SCOPE,
+                    }
+                )
+        except SQLAlchemyError:
+            raise
+        except Exception:
             status = "write_failed"
             logger.warning("Young referenced organization names: write_failed")
         else:
-            store.conn.execute("RELEASE young_referenced_names_refresh")
             fresh_matched = len(observation.names)
             status = (
                 "ok"
