@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from enum import Enum, auto
 from time import monotonic, time
@@ -32,6 +33,7 @@ JW_COURSE_SELECT_URL = "https://jw.ustc.edu.cn/for-std/course-select"
 JW_USER_URL = re.compile(
     r"^https://jw\.ustc\.edu\.cn/for-std/course-select/(?:[^/?#]+/)*\d+(?:[/?#]|$)"
 )
+_OTP_COMPLETION_SECONDS = 30
 
 
 class _LoginStep(Enum):
@@ -159,7 +161,7 @@ class USTCSession:
                 task.cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
-    async def _finish_login(self, target: str) -> None:
+    async def _finish_login(self, target: str, deadline: asyncio.Timeout) -> None:
         success = re.compile(target)
         username = self.page.locator("#nameInput:visible")
         password = self.page.locator('input[type="password"]:visible')
@@ -204,33 +206,53 @@ class USTCSession:
             step = await self._wait_for_login_step(success, {_LoginStep.TOTP: code})
         if step is _LoginStep.TOTP:
             self.logger.info("School authentication: totp")
+            verify_by = asyncio.get_running_loop().time() + min(
+                _OTP_COMPLETION_SECONDS, self.timeout_ms / 1000
+            )
+            expires = deadline.when()
+            if expires is not None and verify_by > expires:
+                deadline.reschedule(verify_by)
             await self._submit_totp(code)
+            callback_started = monotonic()
             step = await self._wait_for_login_step(
                 success, {_LoginStep.PASSWORD: password_form}
             )
-        if step is not _LoginStep.COMPLETE:
-            raise ValueError("School login returned to the password form after OTP")
+            if step is not _LoginStep.COMPLETE:
+                raise ValueError("School login returned to the password form after OTP")
+            self.logger.info(
+                "School authentication: OTP callback reached in %.1fs",
+                monotonic() - callback_started,
+            )
 
     async def _submit_totp(self, code: Locator) -> None:
         if self.totp is None:
             raise ValueError("School login requires USTC_PASSPORT_TOTP_URL")
+        started = monotonic()
         now = time()
         remaining = self.totp.interval - now % self.totp.interval
         if remaining < min(2, self.totp.interval / 2):
             await asyncio.sleep(remaining)
             now = time()
         await code.fill(self.totp.at(int(now)))
+        self.logger.info(
+            "School authentication: OTP input filled in %.1fs", monotonic() - started
+        )
         await self.page.locator('button[type="submit"]:visible').click(
             no_wait_after=True
         )
+        self.logger.info(
+            "School authentication: OTP submit clicked in %.1fs", monotonic() - started
+        )
 
     @asynccontextmanager
-    async def _authentication_time(self, service: str):
+    async def _authentication_time(
+        self, service: str
+    ) -> AsyncGenerator[asyncio.Timeout]:
         self.logger.info("%s sign-in started", service)
         started = monotonic()
         try:
-            async with asyncio.timeout(self.timeout_ms / 1000):
-                yield
+            async with asyncio.timeout(self.timeout_ms / 1000) as deadline:
+                yield deadline
         except (TimeoutError, BrowserTimeoutError):
             raise TimeoutError(
                 f"{service} sign-in timed out after {monotonic() - started:.1f}s"
@@ -243,12 +265,17 @@ class USTCSession:
 
     async def _login(self):
         async def attempt():
-            async with self._authentication_time("Passport"):
+            async with self._authentication_time("Passport") as deadline:
                 await self.context.clear_cookies()
+                navigation_started = monotonic()
                 await self.page.goto(
                     "https://id.ustc.edu.cn", wait_until="domcontentloaded"
                 )
-                await self._finish_login("cas-success")
+                self.logger.info(
+                    "Passport entry navigation completed in %.1fs",
+                    monotonic() - navigation_started,
+                )
+                await self._finish_login("cas-success", deadline)
 
         await AsyncRetrying(
             stop=stop_after_attempt(self.attempts),
@@ -262,16 +289,16 @@ class USTCSession:
 
     async def _after_login(self):
         if self.catalog_login:
-            async with self._authentication_time("Catalog"):
+            async with self._authentication_time("Catalog") as deadline:
                 await self.page.goto(CATALOG_SSO_URL, wait_until="domcontentloaded")
                 await self._finish_login(
-                    r"^https://catalog\.ustc\.edu\.cn/(?!ustc_cas_login)"
+                    r"^https://catalog\.ustc\.edu\.cn/(?!ustc_cas_login)", deadline
                 )
         if self.jw_login:
-            async with self._authentication_time("JW"):
-                await self._login_jw()
+            async with self._authentication_time("JW") as deadline:
+                await self._login_jw(deadline)
 
-    async def _login_jw(self) -> None:
+    async def _login_jw(self, deadline: asyncio.Timeout) -> None:
         await self.page.goto(JW_COURSE_SELECT_URL, wait_until="domcontentloaded")
         if JW_USER_URL.match(self.page.url):
             return
@@ -280,7 +307,7 @@ class USTCSession:
         else:
             await self.page.goto(JW_SSO_URL, wait_until="domcontentloaded")
         await self._finish_login(
-            r"^https://jw\.ustc\.edu\.cn/(?!login(?:[/?#]|$)|ucas-sso/login)"
+            r"^https://jw\.ustc\.edu\.cn/(?!login(?:[/?#]|$)|ucas-sso/login)", deadline
         )
         if JW_USER_URL.match(self.page.url):
             return
