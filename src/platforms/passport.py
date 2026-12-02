@@ -10,7 +10,7 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from enum import StrEnum
-from http.cookiejar import Cookie
+from http.cookiejar import Cookie, DefaultCookiePolicy
 from time import monotonic
 
 import httpx
@@ -49,11 +49,21 @@ def school_timeout_ms() -> int:
 def _create_request_http_client(
     *, cookies: httpx.Cookies, user_agent: str
 ) -> httpx.AsyncClient:
+    cookies.jar.set_policy(
+        DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain)
+    )
+
+    async def apply_cookie_scope(request: httpx.Request) -> None:
+        # HTTPX copies cookies into a default-policy jar when building requests.
+        request.headers.pop("cookie", None)
+        cookies.set_cookie_header(request)
+
     return httpx.AsyncClient(
-        cookies=cookies,
+        cookies=cookies.jar,
         follow_redirects=True,
         trust_env=False,
         limits=httpx.Limits(max_connections=3, max_keepalive_connections=3),
+        event_hooks={"request": [apply_cookie_scope]},
         headers={
             "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
             "user-agent": user_agent,
@@ -540,7 +550,8 @@ class USTCSession:
             self.logger.info(
                 "%s HTTP sign-in interrupted: %s", label, type(error).__name__
             )
-        client.cookies = previous_cookies
+        client.cookies.clear()
+        client.cookies.update(previous_cookies)
         self.logger.info(
             "%s HTTP sign-in fell back to the browser after %.1fs",
             label,

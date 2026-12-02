@@ -379,7 +379,8 @@ async def _young_http_token(session: RequestSession, host: str) -> str | None:
         logger.info("Young HTTP sign-in interrupted: %s", type(error).__name__)
     finally:
         if token is None:
-            client.cookies = previous_cookies
+            client.cookies.clear()
+            client.cookies.update(previous_cookies)
     return token
 
 

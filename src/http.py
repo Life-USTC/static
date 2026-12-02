@@ -4,6 +4,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from http.cookiejar import Cookie
 from math import isfinite
 from typing import Any
 
@@ -163,11 +164,32 @@ def _add_browser_cookies_to_jar(
     for cookie in browser_cookies:
         name = cookie.get("name")
         value = cookie.get("value")
-        if not name or value is None:
+        domain = cookie.get("domain")
+        # The HTTP client has no browser partition context.
+        if not name or value is None or not domain or cookie.get("partitionKey"):
             continue
-        jar.set(
-            name,
-            value,
-            domain=cookie.get("domain") or "",
-            path=cookie.get("path") or "/",
+        timestamp = cookie.get("expires", -1)
+        if not isinstance(timestamp, (int, float)) or not isfinite(timestamp):
+            continue
+        expires = None if timestamp == -1 else int(timestamp)
+        domain_cookie = domain.startswith(".")
+        jar.jar.set_cookie(
+            Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=domain_cookie,
+                domain_initial_dot=domain_cookie,
+                path=cookie.get("path") or "/",
+                path_specified=True,
+                secure=cookie.get("secure", False),
+                expires=expires,
+                discard=expires is None,
+                comment=None,
+                comment_url=None,
+                rest={"HttpOnly": ""} if cookie.get("httpOnly") else {},
+            )
         )
