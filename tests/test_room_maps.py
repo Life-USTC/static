@@ -6,12 +6,32 @@ from pathlib import Path
 
 from PIL import Image
 
-from tools.room_maps import RoomMapError, build_room_maps
+from tools.room_maps import RoomMapError, _render_room_map, build_room_maps
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 class RoomMapBuildTest(unittest.TestCase):
+    def test_renders_transparency_on_white(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            source = Path(temporary_dir) / "source.png"
+            rendered = Path(temporary_dir) / "rendered.png"
+            with Image.new("RGBA", (40, 40), (12, 34, 56, 255)) as image:
+                image.putpixel((0, 0), (0, 0, 0, 0))
+                image.putpixel((2, 2), (0, 0, 0, 128))
+                image.save(source)
+            original = source.read_bytes()
+
+            _render_room_map(source, rendered, [(8, 8), (32, 8), (32, 32), (8, 32)])
+
+            self.assertEqual(source.read_bytes(), original)
+            with Image.open(rendered) as image:
+                self.assertEqual(image.mode, "RGB")
+                self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
+                self.assertEqual(image.getpixel((2, 2)), (127, 127, 127))
+                self.assertEqual(image.getpixel((38, 20)), (12, 34, 56))
+                self.assertNotEqual(image.getpixel((20, 20)), (12, 34, 56))
+
     def test_publishes_annotated_rooms_across_buildings(self) -> None:
         annotations = json.loads(
             (ROOT / "static" / "room_map_annotations.json").read_text(encoding="utf-8")
