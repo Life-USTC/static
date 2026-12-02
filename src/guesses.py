@@ -1,21 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import REAL, Index, Integer, Text, delete, insert
+from sqlalchemy import REAL, Index, Integer, Text, delete, insert, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from .models.api.catalog_api_teach_lesson_list_for_teach import (
-    TeachLessonListResponse,
-)
-from .models.api.jw_ws_schedule_table_datum import (
-    JwWsScheduleTableDatumResponse,
-)
 from .sqlite_backend import open_engine
-from .sqlite_store import GUESSES_FILENAME, SCHEMA_VERSION
+from .sqlite_store import GUESSES_FILENAME, SCHEMA_VERSION, SQLiteModelStore
+from .upstream_contracts import CATALOG_LESSONS, JW_SCHEDULES
 
 
 class _GuessBase(DeclarativeBase):
@@ -88,40 +82,48 @@ class SQLiteGuessStore:
     def rollback(self) -> None:
         self.session.rollback()
 
-    def delete_semester(self, semester_id: str) -> None:
-        self.session.execute(
-            delete(_TeacherSectionGuess).where(
-                _TeacherSectionGuess.semester_id == semester_id
+    def rebuild_from_snapshot(self, store: SQLiteModelStore) -> None:
+        lessons = store.table(CATALOG_LESSONS)
+        self.session.execute(delete(_TeacherSectionGuess))
+        if "semester_id" not in lessons.c:
+            return
+        assignments = store.table(f"{CATALOG_LESSONS}_teacherAssignmentList")
+        schedules = store.table(f"{JW_SCHEDULES}_result_scheduleList")
+        names = store.session.execute(
+            select(
+                schedules.c["lessonId"],
+                schedules.c["personName"],
+                schedules.c["teacherId"],
+                schedules.c["personId"],
             )
+            .where(
+                schedules.c["lessonId"].is_not(None), schedules.c["personName"] != ""
+            )
+            .order_by(schedules.c.fetch_id, schedules.c.position)
         )
+        schedule_people = {}
+        for lesson_id, person_name, teacher_id, person_id in names:
+            schedule_people.setdefault(
+                (lesson_id, person_name), (teacher_id, person_id)
+            )
 
-    def add_teacher_section_guesses(
-        self,
-        *,
-        semester_id: str,
-        catalog_lessons: TeachLessonListResponse,
-        jw_schedules: Sequence[JwWsScheduleTableDatumResponse] | None,
-    ) -> None:
-        schedule_people: dict[tuple[int, str], tuple[int | None, int | None]] = {}
-        for jw_schedule in jw_schedules or []:
-            if not jw_schedule.result:
-                continue
-            for schedule in jw_schedule.result.scheduleList or []:
-                if schedule.lessonId is None or not schedule.personName:
-                    continue
-                key = (schedule.lessonId, schedule.personName)
-                if key not in schedule_people:
-                    schedule_people[key] = (schedule.teacherId, schedule.personId)
-
-        rows = []
-        for lesson in catalog_lessons.root or []:
-            if lesson is None or lesson.id is None:
-                continue
-            for assignment in lesson.teacherAssignmentList or []:
-                if assignment is None or not assignment.cn:
-                    continue
+        rows = store.session.execute(
+            select(
+                lessons.c.semester_id,
+                lessons.c.id,
+                lessons.c.code,
+                assignments.c.cn,
+                assignments.c.en,
+                assignments.c["departmentCode"],
+            )
+            .join(assignments, assignments.c.parent_store_id == lessons.c.store_id)
+            .where(assignments.c.cn != "")
+        )
+        for batch in rows.partitions(1_000):
+            records = []
+            for semester_id, lesson_id, code, name, name_en, department in batch:
                 teacher_id, person_id = schedule_people.get(
-                    (lesson.id, assignment.cn), (None, None)
+                    (lesson_id, name), (None, None)
                 )
                 if teacher_id is not None or person_id is not None:
                     match_source = "jw_schedule_personName"
@@ -138,14 +140,14 @@ class SQLiteGuessStore:
                         "lesson, but no JW teacher/person id was available."
                     )
 
-                rows.append(
+                records.append(
                     {
                         "semester_id": semester_id,
-                        "lesson_id": lesson.id,
-                        "lesson_code": lesson.code,
-                        "teacher_name": assignment.cn,
-                        "teacher_name_en": assignment.en,
-                        "department_code": assignment.departmentCode,
+                        "lesson_id": lesson_id,
+                        "lesson_code": code,
+                        "teacher_name": name,
+                        "teacher_name_en": name_en,
+                        "department_code": department,
                         "teacher_id": teacher_id,
                         "person_id": person_id,
                         "match_source": match_source,
@@ -153,10 +155,8 @@ class SQLiteGuessStore:
                         "reason": reason,
                     }
                 )
-
-        if rows:
             self.session.execute(
                 insert(_TeacherSectionGuess),
-                rows,
+                records,
                 execution_options={"render_nulls": True},
             )

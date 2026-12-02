@@ -27,8 +27,8 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 
 构建器（`main.py`）按需运行：
 
-- **curriculum** — `catalog.ustc.edu.cn` 与教务课表相关上游 → SQLite
-- **公开课程目录** — 课程与教学班详情、课程替代、目录分组、执行计划及公共模块 → SQLite
+- **catalog** — `catalog.ustc.edu.cn` 的课程目录、教学班、考试和培养方案
+- **jw** — `jw.ustc.edu.cn` 的全校开课查询、课表和教室资料
 - **young** — `young.ustc.edu.cn` 智慧团学活动 → 写入同一快照库
 - **blackboard** — `www.bb.ustc.edu.cn` 匿名访客会话可见的课程作业 / 实验 / 参考资料
   → 写入同一快照库的 `blackboard_pages` 与 `blackboard_resources`
@@ -103,60 +103,16 @@ SHA-256 与大小，不重复下载。
 
 ## 给贡献者
 
-日更 CD 使用 academic、jw、young、blackboard 四个 matrix 任务，各自恢复上次可用快照并独立采集。
-academic 采集 Catalog 的课程目录、考试、开课名单和培养方案，也读取 JW 课表与教室资料。
-jw 独立从教务系统的全校开课查询补充课程与教学班资料。
-快照通过 SQLite、契约与静态资源检查后才发布。
-`python main.py --platform academic` 可单独运行课程/教务任务，`--platform jw` 独立补充 JW 资料；省略该参数仍可本地完整构建。
+本地完整构建运行 `uv run python main.py`。单独采集可加
+`--platform catalog`、`--platform jw`、`--platform young` 或 `--platform blackboard`。
+需要观察上游契约时运行 `uv run python main.py --verify-upstream-contract`。
 
-日更由 GitHub Actions（`build.yml`）驱动。Pages 发布成功后 `request-import` 通过 webhook
-触发服务端导入。跨仓触发需要在 static 仓库配置 `STATIC_IMPORT_WEBHOOK_URL` 和独立的
-`STATIC_IMPORT_WEBHOOK_SECRET`，不需要 GitHub token。发布器使用带时间戳和 delivery UUID
-的 HMAC 签名；接收端校验后持久化队列并返回 202。
-`build-status.json` 和 manifest 中的 `degraded` 表示本次构建存在未完成的采集任务。
-即使 workflow 成功，也应检查该状态和 manifest 中列出的不可用来源。
-本地用 `uv run ruff check .`、`uv run ruff format --check .` 和
-`uv run ty check .` 检查代码，用
-`uv run python -m unittest discover -s tests -q` 运行测试。
+Pages 发布成功后，`request-import` 通过 webhook 触发服务端导入。配置项为
+`STATIC_IMPORT_WEBHOOK_URL` 和 `STATIC_IMPORT_WEBHOOK_SECRET`。即使 workflow 成功，
+也应检查 manifest 中的 `health` 和不可用来源。
 
-课程采集覆盖学校学期列表中的全部学期，不按年份截断课程或考试。已结束学期的
-课程与课表、考试分别缓存，只有对应来源完整、每份响应未满 30 天时才复用；未结束
-学期每次刷新。缺少考试缓存的旧学期会补抓考试，无需重复抓取仍新鲜的课程和课表。
-课程列表超时、连接/读写或远程协议错误、502/504 时，将该学期声明为
-`curriculum_unavailable_semester_ids`，移除其课程、课表和猜测的局部数据，并仅保留真实
-失败来源的 `ok=0` 记录；教务课表在既有有限重试耗尽后采用同样规则。服务端应保留这些
-学期的生产数据，下一次构建重新尝试。类型校验失败、空响应或返回教学班 ID 与请求
-不一致仍会中止整个更新，保留此前产物。
-
-考试接口超时、连接/读写或远程协议错误、502/504 会记录失败的 `upstream_fetches`（`ok=0`），
-并在 `catalog_exam_unavailable_semester_ids` 中列出，下次运行继续重试。这些学期的考试
-不可用于覆盖或删除生产记录；只有成功响应（包括空列表）才有权威性。其他 HTTP 错误、本地请求协议错误、
-非 JSON 或类型校验失败仍中止更新。`curriculum_fetch_status=partial_sources_unavailable` 明确表示
-部分来源不可用，不等同于全部来源成功。成功与不可用的学期范围必须完整覆盖学校列表，
-每个不可用声明必须对应明确失败记录。
-
-`upstream_fetches.fetched_at` 保留每个来源的实际抓取时间。metadata 的
-`selected_semester_ids`、`refreshed_semester_ids`、`cached_ended_semester_ids` 描述课程与
-课表范围；`catalog_exam_refreshed_semester_ids`、`catalog_exam_cached_semester_ids` 与
-`catalog_exam_successful_semester_ids` 分别描述考试请求、缓存和可用范围。
-`curriculum_successful_semester_ids` 列出课程与课表都完整的范围。
-课程与考试的最小学期 ID 均为 1，`generated_at` 为此次产物完成组装的时间。
-
-SQLite schema 6 始终包含 `jw_room_types`（可为空）。课表中的教室对象提供常见类型，
-教学班仅提供 `roomTypeId`；缺少描述的引用从教务 lesson-search 的真实 `roomType` 对象
-补齐，保留学期和 fetch provenance。补充字典每次构建重新抓取，只访问仍缺类型的学期；
-分页不完整、类型冲突或仍有未解析引用会阻止发布。该表只存类型描述，不保存查询账号路径。
-
-本地执行 `uv run python main.py --curriculum` 会在 Pydantic validation 前累计原始
-JSON，并在替换 SQLite 和 expected schema 前完成契约检查。Observed schemas 与 report
-只写入被 git 忽略、不会发布到 Pages 的 `.artifacts/upstream-contracts/`。使用
-`uv run python main.py --verify-upstream-contract` 可强制刷新学校列出的所有学期，
-获得完整的本地 fetch-context coverage。
-
-上游新增字段、缺失 required 字段和类型不兼容会使 builder 失败。有完整 context
-coverage 或至少两个独立 fetch 的多余 optional 才会失败；incremental 单 context 仅提示。
-单次抓取也不足以证明长期 nullability；未出现的 nullable / union 分支、始终为 null 的值
-和空数组元素类型会明确写入 report 作为 warning，并保留计数供后续人工判断。
+本地检查使用 `uv run ruff check .`、`uv run ruff format --check .` 和
+`uv run ty check .`。离线测试使用 `uv run python -m unittest discover -s tests -q`。
 
 ## License & Warranty
 

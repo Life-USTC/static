@@ -10,16 +10,19 @@ from typing import cast
 from sqlalchemy import Connection, MetaData, Table, func, inspect, literal, select
 from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 
-if __package__:
-    from tools.snapshot_health import build_health
-    from tools.sqlite_file import snapshot_connection
-else:
+if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools.snapshot_health import build_health
-    from tools.sqlite_file import snapshot_connection
+
+from src.platforms.bb import CONTENTS_SOURCE, PAGES_SOURCE, RESOURCES_SOURCE
+from src.platforms.jw import COURSES, LESSONS
+from src.platforms.young import YOUNG_ACTIVE_SOURCE, YOUNG_ENDED_SOURCE
+from src.upstream_contracts import JW_SCHEDULES
+from tools.snapshot_health import build_health
+from tools.sqlite_file import snapshot_connection
 
 EXPECTED_SCHEMA_COUNT = 11
 OBSERVED_SCHEMA_COUNT = 5
+DEFAULT_DIAGNOSTIC_DIR = Path(".artifacts/upstream-contracts")
 CATALOG_OUTPUTS = {
     "course_catalog": ("course_search", "course_infos"),
     "course_substitutions": ("course_substitute_pool_list",),
@@ -37,7 +40,13 @@ CATALOG_OUTPUTS = {
         "program_courses",
     ),
 }
-BUILDER_NAMES = ("curriculum", *CATALOG_OUTPUTS, "young", "blackboard")
+CONTRACT_BUILDERS = ("catalog_curriculum", "jw")
+BUILDER_NAMES = (*CONTRACT_BUILDERS, *CATALOG_OUTPUTS, "young", "blackboard")
+SOURCE_TABLES = {
+    "jw": (COURSES, LESSONS, JW_SCHEDULES),
+    "young": (YOUNG_ACTIVE_SOURCE, YOUNG_ENDED_SOURCE),
+    "blackboard": (PAGES_SOURCE, CONTENTS_SOURCE, RESOURCES_SOURCE),
+}
 
 
 class BuildVerificationError(RuntimeError):
@@ -67,7 +76,7 @@ def _load_builders(status_path: Path) -> dict[str, dict[str, str]]:
         name
         for name in BUILDER_NAMES
         if not isinstance(builders[name], dict)
-        or builders[name].get("status") not in {"ok", "failed"}
+        or builders[name].get("status") not in ("ok", "failed")
     ]
     if invalid:
         raise BuildVerificationError(
@@ -85,6 +94,8 @@ def _append_summary(path: Path | None, content: str) -> None:
 def _write_status_summary(
     summary_path: Path | None,
     builders: dict[str, dict[str, str]],
+    *,
+    contracts_skipped: bool = False,
 ) -> None:
     lines = [
         "## Static build status\n\n",
@@ -93,11 +104,11 @@ def _write_status_summary(
         "|---|---|\n",
     ]
     lines.extend(f"| {name} | {builders[name]['status']} |\n" for name in BUILDER_NAMES)
-    if builders["curriculum"]["status"] != "ok":
+    if contracts_skipped:
         lines.extend(
             [
                 "\n",
-                "Contract diagnostics are skipped because the curriculum builder "
+                "Contract diagnostics are skipped because Catalog curriculum or JW "
                 "did not complete successfully.\n",
             ]
         )
@@ -119,12 +130,12 @@ def _verify_builder_outputs(
     build_dir: Path,
     builders: dict[str, dict[str, str]],
 ) -> None:
-    successful = {name for name, result in builders.items() if result["status"] == "ok"}
+    successful = {name for name in BUILDER_NAMES if builders[name]["status"] == "ok"}
     snapshot = (build_dir / "life-ustc-static.sqlite").resolve()
-    if successful and not snapshot.is_file():
+    if not snapshot.is_file():
         raise BuildVerificationError(f"Missing SQLite output: {snapshot}")
     if (
-        "curriculum" in successful
+        "catalog_curriculum" in successful
         and not (build_dir / "life-ustc-static-guesses.sqlite").is_file()
     ):
         raise BuildVerificationError("Missing curriculum guesses snapshot")
@@ -146,6 +157,15 @@ def _verify_builder_outputs(
                             f"Empty school catalog table: {table.name}"
                         )
             _verify_section_counts(db)
+            tables = set(inspect(db).get_table_names())
+            for builder, required in SOURCE_TABLES.items():
+                if builder not in successful:
+                    continue
+                missing = sorted(set(required) - tables)
+                if missing:
+                    raise BuildVerificationError(
+                        f"Missing {builder} snapshot table(s): {', '.join(missing)}"
+                    )
     except NoSuchTableError as error:
         raise BuildVerificationError(
             f"Unreadable school catalog: no such table: {error}"
@@ -276,17 +296,24 @@ def verify_build(
     *,
     build_dir: Path,
     status_path: Path,
-    diagnostic_dir: Path,
+    diagnostic_dir: Path | None = None,
     summary_path: Path | None = None,
 ) -> None:
     """Verify a build, handling builder status before diagnostics."""
     builders = _load_builders(status_path)
-    _write_status_summary(summary_path, builders)
+    contracts_ready = all(
+        builders[name]["status"] == "ok" for name in CONTRACT_BUILDERS
+    )
+    _write_status_summary(
+        summary_path,
+        builders,
+        contracts_skipped=diagnostic_dir is not None and not contracts_ready,
+    )
     _verify_expected_schemas(build_dir)
     _verify_builder_outputs(build_dir, builders)
     _verify_room_maps(build_dir)
 
-    if builders["curriculum"]["status"] == "ok":
+    if diagnostic_dir is not None and contracts_ready:
         _verify_contract_report(diagnostic_dir, summary_path)
 
 
@@ -299,9 +326,17 @@ def main() -> int:
     parser.add_argument(
         "--diagnostic-dir",
         type=Path,
-        default=Path(".artifacts/upstream-contracts"),
+        help="Verify observed contracts in this directory",
+    )
+    parser.add_argument(
+        "--verify-contracts",
+        action="store_true",
+        help=f"Verify observed contracts in {DEFAULT_DIAGNOSTIC_DIR} by default",
     )
     args = parser.parse_args()
+    diagnostic_dir = args.diagnostic_dir
+    if diagnostic_dir is None and args.verify_contracts:
+        diagnostic_dir = DEFAULT_DIAGNOSTIC_DIR
     summary_path = (
         Path(os.environ["GITHUB_STEP_SUMMARY"])
         if os.environ.get("GITHUB_STEP_SUMMARY")
@@ -311,7 +346,7 @@ def main() -> int:
         verify_build(
             build_dir=args.build_dir,
             status_path=args.status_path,
-            diagnostic_dir=args.diagnostic_dir,
+            diagnostic_dir=diagnostic_dir,
             summary_path=summary_path,
         )
     except BuildVerificationError as error:

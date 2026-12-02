@@ -21,6 +21,7 @@ from src.platforms.young import (
     YOUNG_NAMES_SOURCE,
     YOUNG_TREE_ENDPOINT,
     YoungReferencedNames,
+    YoungResult,
     _access_token_from_storage,
     _fetch_young_event_list,
     _fetch_young_referenced_names,
@@ -29,6 +30,8 @@ from src.platforms.young import (
     _store_young_event_payload,
     _young_api_url,
     _young_referenced_ids,
+    apply_young,
+    collect_young,
     make_young_events,
 )
 from src.sqlite_store import SQLiteModelStore
@@ -302,7 +305,7 @@ class YoungEventRefreshTest(unittest.IsolatedAsyncioTestCase):
                 curriculum_store.close()
 
             await _run_builders(
-                [("curriculum", curriculum_builder, (snapshot_path,))],
+                [("catalog_curriculum", curriculum_builder)],
                 status_path=status_path,
             )
 
@@ -906,7 +909,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                 await make_young_events()
             self.assertEqual(snapshot.read_bytes(), original)
 
-    async def test_generated_optional_names_table_passes_existing_build_verifier(self):
+    async def test_staged_names_pass_existing_build_verifier(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             build = root / "build"
@@ -924,10 +927,22 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                 patch("src.platforms.young.USTCSession", lambda **_: session),
                 patch("src.platforms.young._prepare_young_session", new=AsyncMock()),
             ):
-                await make_young_events()
-            store = SQLiteModelStore(build / SNAPSHOT_FILENAME, reset=False)
-            self.assertEqual(len(_names_rows(store)), 1)
-            store.close()
+                result = await collect_young()
+            self.assertFalse(build.exists())
+            staged = result.model_dump_json()
+            self.assertNotIn("UNREFERENCED_SIBLING_NAME", staged)
+            self.assertNotIn("unreferenced-parent", staged)
+            result = YoungResult.model_validate_json(staged)
+            store = SQLiteModelStore(build / SNAPSHOT_FILENAME)
+            try:
+                with store.transaction():
+                    apply_young(store, result)
+                self.assertEqual(
+                    [(identifier, name) for identifier, name, _ in _names_rows(store)],
+                    [("one", "Same name")],
+                )
+            finally:
+                store.close()
             schemas = build / "schemas" / "upstream"
             schemas.mkdir(parents=True)
             for index in range(11):

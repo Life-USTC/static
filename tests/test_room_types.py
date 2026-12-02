@@ -105,6 +105,38 @@ class RoomTypeTest(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
+    async def test_fetched_roster_updates_only_matching_cached_room_type(self):
+        store = _store()
+        self.addCleanup(store.close)
+        with patch(
+            "src.platforms.jw.fetch_jw_courses_json",
+            AsyncMock(side_effect=[_payload(29), _payload(23, 30)]),
+        ) as request:
+            await ensure_room_types(session=MagicMock(), store=store)
+            request.reset_mock()
+            updated = _payload(23)
+            updated["data"][0]["roomType"]["nameZh"] = "改名"
+            await ensure_room_types(
+                session=MagicMock(),
+                store=store,
+                roster_room_types={
+                    "221": _parse_room_types(updated),
+                    "241": _parse_room_types(updated),
+                },
+            )
+            request.assert_not_awaited()
+        self.assertEqual(
+            store.conn.execute(
+                "SELECT id, semester_id, nameZh FROM jw_room_types ORDER BY id"
+            ).fetchall(),
+            [
+                (23, "221", "改名"),
+                (29, "241", "教室类型29"),
+                (30, "221", "教室类型30"),
+            ],
+        )
+        self.assertEqual(store.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     async def test_network_failure_cannot_turn_missing_dictionary_into_success(self):
         store = _store()
         try:

@@ -9,27 +9,66 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from src.http import RequestSession
+from src.models.api.jw_ws_schedule_table_datum import LessonListItem
 from src.platforms.jw import (
     COURSES,
     LESSONS,
     fetch_jw_courses_json,
-    refresh_jw_profiles,
+    refresh_jw,
 )
 from src.sqlite_store import SQLiteModelStore
+from src.upstream_contracts import JW_SCHEDULES
+
+
+def _roomless_roster(rows):
+    return {
+        "data": [{"roomType": None, **row} for row in rows],
+        "_page_": {
+            "currentPage": 1,
+            "rowsInPage": len(rows),
+            "rowsPerPage": len(rows),
+            "totalRows": len(rows),
+            "totalPages": int(bool(rows)),
+        },
+    }
+
+
+def _schedule(lesson_ids):
+    return {
+        "result": {
+            "lessonList": [
+                dict.fromkeys(LessonListItem.model_fields) | {"id": lesson_id}
+                for lesson_id in lesson_ids
+            ],
+            "scheduleList": [],
+            "scheduleGroupList": [],
+        }
+    }
+
+
+async def _mock_schedule(_session, lesson_ids):
+    return _schedule(lesson_ids)
 
 
 class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
-    async def test_mock_jw_response_is_persisted_to_sqlite(self):
+    async def test_jw_roster_supplies_both_profiles_and_schedule_chunks(self):
         paths = []
         requested_pages = []
+        requested_schedule_ids = []
         course_select = "/for-std/course-select"
         index = "/for-std/lesson-search/index/123"
         search = "/for-std/lesson-search/semester/461/search/123"
 
         def upstream(request: httpx.Request) -> httpx.Response:
             self.assertEqual(request.url.host, "jw.ustc.edu.cn")
-            self.assertEqual(request.method, "GET")
             path = request.url.path
+            if path == "/ws/schedule-table/datum":
+                self.assertEqual(request.method, "POST")
+                form = json.loads(request.content)
+                chunk = tuple(int(value) for value in form["lessonIds"])
+                requested_schedule_ids.append(chunk)
+                return httpx.Response(200, json=_schedule(chunk))
+            self.assertEqual(request.method, "GET")
             paths.append(path)
             if path == course_select:
                 return httpx.Response(302, headers={"Location": course_select + "/123"})
@@ -56,6 +95,7 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
                     "code": f"JW.{lesson_id}",
                     "course": {"id": 11, "code": "JW", "nameZh": "测试课程"},
                     "semester": {"id": 461, "endDate": "2099-01-01"},
+                    "roomType": None,
                 }
                 for lesson_id in range(first, last + 1)
             ]
@@ -79,9 +119,7 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.MockTransport(upstream), follow_redirects=True
             ) as client:
                 with closing(SQLiteModelStore(snapshot)) as store:
-                    await refresh_jw_profiles(
-                        RequestSession(client=client, page=None), store
-                    )
+                    await refresh_jw(RequestSession(client=client, page=None), store)
             with closing(sqlite3.connect(snapshot)) as published:
                 self.assertEqual(
                     published.execute(
@@ -97,22 +135,36 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
                     [(11, "测试课程")],
                 )
                 self.assertEqual(
+                    published.execute(
+                        f"SELECT id, chunk_index FROM {JW_SCHEDULES}_result_lessonList "
+                        "ORDER BY id"
+                    ).fetchall(),
+                    [
+                        (lesson_id, (lesson_id - 1) // 100)
+                        for lesson_id in range(1, 202)
+                    ],
+                )
+                self.assertEqual(
                     published.execute("PRAGMA foreign_key_check").fetchall(), []
                 )
         self.assertEqual(
             paths, [course_select, course_select + "/123", index, search, search]
         )
         self.assertEqual(requested_pages, ["1,200", "2,200"])
+        self.assertEqual(
+            sorted(requested_schedule_ids),
+            [tuple(range(1, 101)), tuple(range(101, 201)), (201,)],
+        )
 
     async def test_historical_refresh_keeps_the_newer_course_profile(self):
         store = SQLiteModelStore(":memory:")
         self.addCleanup(store.close)
         older, newer = "400", "461"
-        terms = [(newer, "2026年秋季学期"), (older, "2024年秋季学期")]
+        terms = [(newer, "2025年秋季学期"), (older, "2024年秋季学期")]
 
         async def fetch(_session, semester_id):
-            return {
-                "data": [
+            return _roomless_roster(
+                [
                     {
                         "id": int(semester_id),
                         "code": f"001.{semester_id}",
@@ -121,10 +173,10 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
                             "code": "001",
                             "nameZh": f"课程 {semester_id}",
                         },
-                        "semester": {"id": int(semester_id)},
+                        "semester": {"id": int(semester_id), "endDate": "2020-01-01"},
                     }
                 ]
-            }
+            )
 
         with (
             patch("src.platforms.jw.fetch_jw_semesters", AsyncMock(return_value=terms)),
@@ -132,16 +184,17 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
                 "src.platforms.jw.fetch_jw_courses_json",
                 AsyncMock(side_effect=fetch),
             ) as requests,
+            patch("src.platforms.jw.fetch_jw_schedule_table_json", _mock_schedule),
         ):
             session = AsyncMock()
-            await refresh_jw_profiles(session, store)
+            await refresh_jw(session, store)
             with store.conn:
                 store.conn.execute(
                     "DELETE FROM metadata WHERE key=?",
                     (f"jw_catalog_semester_{older}",),
                 )
             requests.reset_mock()
-            await refresh_jw_profiles(session, store)
+            await refresh_jw(session, store)
             requests.assert_awaited_once_with(session, older)
 
         self.assertEqual(
@@ -201,7 +254,7 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
             "id": 2,
             "code": "001.01",
             "course": course,
-            "semester": {"id": 461, "endDate": "2027-01-15"},
+            "semester": {"id": 461, "endDate": "2020-01-15"},
             "credits": 2,
             "teacherAssignmentList": [{"person": {"private": "discard"}}],
         }
@@ -212,11 +265,12 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
             ) as terms,
             patch(
                 "src.platforms.jw.fetch_jw_courses_json",
-                AsyncMock(return_value={"data": [row]}),
+                AsyncMock(return_value=_roomless_roster([row])),
             ) as fetch,
+            patch("src.platforms.jw.fetch_jw_schedule_table_json", _mock_schedule),
         ):
-            await refresh_jw_profiles(AsyncMock(), store)
-            await refresh_jw_profiles(AsyncMock(), store)
+            await refresh_jw(AsyncMock(), store)
+            await refresh_jw(AsyncMock(), store)
             fetch.assert_awaited_once()
             self.assertEqual(terms.await_count, 2)
             profile = json.loads(
@@ -233,9 +287,14 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
                 "DELETE FROM metadata WHERE key='jw_catalog_semester_461'"
             )
             store.conn.commit()
-            fetch.side_effect = ValueError("invalid response")
-            with self.assertRaisesRegex(RuntimeError, "semesters: 461"):
-                await refresh_jw_profiles(AsyncMock(), store)
+            fetch.side_effect = httpx.ConnectError("request failed")
+            await refresh_jw(AsyncMock(), store)
+            self.assertEqual(
+                store.conn.execute(
+                    "SELECT value FROM metadata WHERE key='jw_catalog_failed_semesters'"
+                ).fetchone(),
+                ("461",),
+            )
             self.assertEqual(
                 store.conn.execute(f"SELECT COUNT(*) FROM {LESSONS}").fetchone()[0], 1
             )

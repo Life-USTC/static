@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
+from pydantic import BaseModel, ConfigDict, JsonValue
 from sqlalchemy import Column, ForeignKey, Integer, Text, bindparam, delete, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -46,6 +47,16 @@ class YoungReferencedNames:
     names: dict[str, str]
     response_sha256: str
     observed_at: str
+
+
+class YoungResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    active: dict[str, JsonValue]
+    ended: dict[str, JsonValue]
+    names: YoungReferencedNames | None
+    names_fetch_failed: bool
+    synced_at: str
 
 
 def _young_referenced_ids(
@@ -350,6 +361,8 @@ def _store_young_event_payload(
     list_type: str,
     page_size: int,
 ) -> int:
+    if payload.get("success") is not True:
+        raise ValueError(f"Young endpoint {endpoint} reported an unsuccessful result")
     records = _young_records(payload)
     total = _young_total(payload)
     _validate_young_record_ids(records, endpoint=endpoint)
@@ -500,7 +513,88 @@ async def _fetch_young_event_list(
     return first_payload
 
 
+async def collect_young() -> YoungResult:
+    async with USTCSession(after_login_services=False) as session:
+        await _prepare_young_session(session)
+
+        async def fetch(endpoint: str) -> dict[str, Any]:
+            return await _fetch_young_event_list(
+                session, endpoint=endpoint, page_size=YOUNG_PAGE_SIZE
+            )
+
+        active, ended = await fetch_in_batches(
+            fetch, [YOUNG_ACTIVE_ENDPOINT, YOUNG_ENDED_ENDPOINT], 2, 0.2
+        )
+        references, _ = _young_referenced_ids(
+            _young_records(active) + _young_records(ended)
+        )
+        names = None
+        names_fetch_failed = False
+        if references:
+            try:
+                async with asyncio.timeout(min(session.timeout_ms, 60_000) / 1_000):
+                    names = await _fetch_young_referenced_names(session, references)
+            except Exception:
+                names_fetch_failed = True
+                logger.warning("Young referenced organization names: fetch_failed")
+
+    return YoungResult(
+        active=active,
+        ended=ended,
+        names=names,
+        names_fetch_failed=names_fetch_failed,
+        synced_at=datetime.now(UTC).isoformat(),
+    )
+
+
+def apply_young(store: SQLiteModelStore, result: YoungResult) -> None:
+    references, references_complete = _young_referenced_ids(
+        _young_records(result.active) + _young_records(result.ended)
+    )
+    store.delete_source_fetches(YOUNG_ACTIVE_SOURCE)
+    active_count = _store_young_event_payload(
+        store,
+        source=YOUNG_ACTIVE_SOURCE,
+        endpoint=YOUNG_ACTIVE_ENDPOINT,
+        payload=result.active,
+        list_type="active",
+        page_size=YOUNG_PAGE_SIZE,
+    )
+    store.delete_source_fetches(YOUNG_ENDED_SOURCE)
+    ended_count = _store_young_event_payload(
+        store,
+        source=YOUNG_ENDED_SOURCE,
+        endpoint=YOUNG_ENDED_ENDPOINT,
+        payload=result.ended,
+        list_type="ended",
+        page_size=YOUNG_PAGE_SIZE,
+    )
+    store.put_metadata(
+        {
+            "young_events_mode": "full",
+            "young_events_synced_at": result.synced_at,
+            "young_active_record_count": active_count,
+            "young_active_total": _young_total(result.active),
+            "young_ended_record_count": ended_count,
+            "young_ended_total": _young_total(result.ended),
+        }
+    )
+    _refresh_young_referenced_names(
+        store,
+        references,
+        complete=references_complete,
+        observation=result.names,
+        status="fetch_failed" if result.names_fetch_failed else "no_references",
+    )
+    logger.info(
+        "Stored %s active Young event(s) and %s ended event(s)",
+        active_count,
+        ended_count,
+    )
+
+
 async def make_young_events() -> None:
+    result = await collect_young()
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     snapshot_path = BUILD_DIR / SNAPSHOT_FILENAME
     reuse_snapshot = snapshot_path.exists()
@@ -514,80 +608,8 @@ async def make_young_events() -> None:
 
         store = SQLiteModelStore(staged_snapshot_path, reset=not reuse_snapshot)
         try:
-            async with USTCSession(after_login_services=False) as session:
-                await _prepare_young_session(session)
-
-                async def fetch(endpoint):
-                    return await _fetch_young_event_list(
-                        session, endpoint=endpoint, page_size=YOUNG_PAGE_SIZE
-                    )
-
-                active_payload, ended_payload = await fetch_in_batches(
-                    fetch, [YOUNG_ACTIVE_ENDPOINT, YOUNG_ENDED_ENDPOINT], 2, 0.2
-                )
-                references, references_complete = _young_referenced_ids(
-                    _young_records(active_payload) + _young_records(ended_payload)
-                )
-                names = None
-                names_status = "no_references"
-                if references:
-                    try:
-                        async with asyncio.timeout(
-                            min(session.timeout_ms, 60_000) / 1_000
-                        ):
-                            names = await _fetch_young_referenced_names(
-                                session, references
-                            )
-                    except Exception:
-                        names_status = "fetch_failed"
-                        logger.warning(
-                            "Young referenced organization names: fetch_failed"
-                        )
-
-            store.delete_source_fetches(YOUNG_ACTIVE_SOURCE)
-            active_count = _store_young_event_payload(
-                store,
-                source=YOUNG_ACTIVE_SOURCE,
-                endpoint=YOUNG_ACTIVE_ENDPOINT,
-                payload=active_payload,
-                list_type="active",
-                page_size=YOUNG_PAGE_SIZE,
-            )
-            store.delete_source_fetches(YOUNG_ENDED_SOURCE)
-            ended_count = _store_young_event_payload(
-                store,
-                source=YOUNG_ENDED_SOURCE,
-                endpoint=YOUNG_ENDED_ENDPOINT,
-                payload=ended_payload,
-                list_type="ended",
-                page_size=YOUNG_PAGE_SIZE,
-            )
-
-            # Keep Young freshness independent from the shared snapshot
-            # generated_at, which unrelated builders may update later.
-            young_synced_at = datetime.now(UTC).isoformat()
-            store.put_metadata(
-                {
-                    "young_events_mode": "full",
-                    "young_events_synced_at": young_synced_at,
-                    "young_active_record_count": active_count,
-                    "young_active_total": _young_total(active_payload),
-                    "young_ended_record_count": ended_count,
-                    "young_ended_total": _young_total(ended_payload),
-                }
-            )
-            _refresh_young_referenced_names(
-                store,
-                references,
-                complete=references_complete,
-                observation=names,
-                status=names_status,
-            )
-            logger.info(
-                "Stored %s active Young event(s) and %s ended event(s)",
-                active_count,
-                ended_count,
-            )
+            with store.transaction():
+                apply_young(store, result)
         finally:
             store.close()
 

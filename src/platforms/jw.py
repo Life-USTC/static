@@ -1,19 +1,37 @@
 import json
 import logging
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import batched
+from typing import Any
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
-import httpx
 from bs4 import BeautifulSoup
 from sqlalchemy import Column, ForeignKey, Integer, Text, func, literal, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from src.batch import fetch_in_batches, refresh_due
+from src.curriculum import (
+    JW_SCHEDULE_CHUNK_SIZE,
+    JW_SCHEDULE_TABLE_URL,
+    UPSTREAM_UNAVAILABLE,
+    SemesterFetch,
+    complete_jw_chunks,
+    expected_jw_chunks_key,
+    read_metadata,
+    semester_fetches,
+    semester_id_list,
+    unavailable_error,
+    within_cache_age,
+)
 from src.http import RequestSession
-from src.models.api.catalog_api_teach_lesson_list_for_teach import TeachLessonListItem
 from src.models.api.jw_for_std_lesson_search_semester import FieldPage, RoomType
+from src.models.api.jw_ws_schedule_table_datum import JwWsScheduleTableDatumResponse
+from src.observed_contracts import ObservedContractCollector
 from src.sqlite_store import SQLiteModelStore
+from src.upstream_contracts import JW_SCHEDULES
 
 _jw_user_id_cache: WeakKeyDictionary[RequestSession, str] = WeakKeyDictionary()
 
@@ -102,16 +120,90 @@ async def fetch_jw_semesters(session: RequestSession) -> list[tuple[str, str]]:
 
 
 async def fetch_jw_schedule_table_json(
-    session: RequestSession, course_list: list[TeachLessonListItem]
+    session: RequestSession, lesson_ids: tuple[int, ...]
 ) -> dict:
-    url = "https://jw.ustc.edu.cn/ws/schedule-table/datum"
-    course_id_list = [str(course.id) for course in course_list]
     return await session.post_json(
-        url=url,
-        data={"lessonIds": course_id_list},
+        url=JW_SCHEDULE_TABLE_URL,
+        data={"lessonIds": [str(lesson_id) for lesson_id in lesson_ids]},
         timeout=30_000,
         transient_retries=2,
     )
+
+
+async def _fetch_schedule_chunks(
+    session: RequestSession,
+    contracts: ObservedContractCollector,
+    semester_id: str,
+    lesson_ids: list[int],
+) -> list[JwWsScheduleTableDatumResponse]:
+    if lesson_ids:
+        contracts.require_contexts(JW_SCHEDULES, {f"semester={semester_id}"})
+
+    async def collect_chunk(
+        request: tuple[int, tuple[int, ...]],
+    ) -> JwWsScheduleTableDatumResponse:
+        chunk_index, chunk = request
+        payload = await fetch_jw_schedule_table_json(session, chunk)
+        contracts.observe_and_assert_compatible(
+            JW_SCHEDULES,
+            payload,
+            JwWsScheduleTableDatumResponse,
+            fetch_context=f"semester={semester_id};chunk={chunk_index}",
+            coverage_context=f"semester={semester_id}",
+        )
+        response = JwWsScheduleTableDatumResponse.model_validate(payload)
+        requested_ids = set(chunk)
+        result = response.result
+        if result is None or result.lessonList is None:
+            raise ValueError(f"JW response has no lesson list for {semester_id}")
+        returned_ids = [lesson.id for lesson in result.lessonList]
+        if (
+            len(returned_ids) != len(requested_ids)
+            or set(returned_ids) != requested_ids
+        ):
+            raise ValueError(
+                f"JW returned unexpected lesson IDs for {semester_id} "
+                f"chunk {chunk_index}"
+            )
+        for rows in (result.scheduleList, result.scheduleGroupList):
+            if rows is None or any(row.lessonId not in requested_ids for row in rows):
+                raise ValueError(
+                    f"JW schedule/group list is incomplete for {semester_id}"
+                )
+        return response
+
+    return await fetch_in_batches(
+        collect_chunk,
+        enumerate(batched(lesson_ids, JW_SCHEDULE_CHUNK_SIZE, strict=False)),
+        3,
+        0,
+    )
+
+
+def _store_schedule(
+    store: SQLiteModelStore,
+    semester_id: str,
+    previous: Iterable[SemesterFetch],
+    chunks: list[JwWsScheduleTableDatumResponse],
+    now: datetime,
+) -> None:
+    store.delete_fetches([item.id for item in previous])
+    store.put_metadata(
+        {
+            expected_jw_chunks_key(semester_id): len(chunks),
+            f"jw_schedule_fetched_at_{semester_id}": now.isoformat(),
+        }
+    )
+    for chunk_index, response in enumerate(chunks):
+        context = {"semester_id": semester_id, "chunk_index": chunk_index}
+        store.store_fetched_response(
+            JW_SCHEDULES,
+            JW_SCHEDULE_TABLE_URL,
+            response,
+            method="POST",
+            context=context,
+            row_context=context,
+        )
 
 
 ROOM_TYPE_SOURCE = "jw_lesson_search_room_types"
@@ -179,11 +271,76 @@ def _missing_room_type_semesters(store: SQLiteModelStore) -> dict[int, set[str]]
     return result
 
 
-async def ensure_room_types(
-    *, session: RequestSession, store: SQLiteModelStore
+def _store_room_types(
+    store: SQLiteModelStore, semester_id: str, room_types: list[RoomType]
 ) -> None:
-    """Refresh the small supplemental dictionary from current authoritative objects."""
-    store.delete_source_fetches(ROOM_TYPE_SOURCE)
+    url = f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{semester_id}"
+    fetch_id = store.record_fetch(
+        source=ROOM_TYPE_SOURCE,
+        method="GET",
+        url=url,
+        context={"semester_id": semester_id},
+    )
+    if not room_types:
+        return
+    table = store.table("jw_room_types")
+    statement = sqlite_insert(table)
+    store.session.execute(
+        statement.on_conflict_do_update(
+            index_elements=[table.c.id, table.c.semester_id],
+            set_={
+                key: statement.excluded[key]
+                for key in ("code", "nameZh", "nameEn", "fetch_id")
+            },
+        ),
+        [
+            {
+                "id": item.id,
+                "semester_id": semester_id,
+                "code": item.code,
+                "nameZh": item.nameZh,
+                "nameEn": item.nameEn,
+                "fetch_id": fetch_id,
+            }
+            for item in room_types
+        ],
+    )
+
+
+async def ensure_room_types(
+    *,
+    session: RequestSession,
+    store: SQLiteModelStore,
+    roster_room_types: Mapping[str, list[RoomType]] | None = None,
+) -> None:
+    """Update known room types from fetched rosters and resolve missing IDs."""
+    if roster_room_types is None:
+        store.delete_source_fetches(ROOM_TYPE_SOURCE)
+        roster_room_types = {}
+    elif roster_room_types:
+        table = store.table("jw_room_types")
+        known = {
+            (term, id_): (code, name_zh, name_en)
+            for term, id_, code, name_zh, name_en in store.session.execute(
+                select(
+                    table.c.semester_id,
+                    table.c.id,
+                    table.c.code,
+                    table.c["nameZh"],
+                    table.c["nameEn"],
+                ).where(table.c.semester_id.in_(roster_room_types))
+            )
+        }
+        for semester_id, room_types in roster_room_types.items():
+            changed = [
+                item
+                for item in room_types
+                if (key := (semester_id, item.id)) in known
+                and known[key] != (item.code, item.nameZh, item.nameEn)
+            ]
+            if changed:
+                _store_room_types(store, semester_id, changed)
+
     attempted: set[str] = set()
     while missing := _missing_room_type_semesters(store):
         candidates = set().union(*missing.values()) - attempted
@@ -191,64 +348,37 @@ async def ensure_room_types(
             raise ValueError(f"Unresolved JW room types: {sorted(missing)}")
         semester_id = max(
             candidates,
-            key=lambda sid: (sum(sid in ids for ids in missing.values()), int(sid)),
+            key=lambda sid: (
+                sid in roster_room_types,
+                sum(sid in ids for ids in missing.values()),
+                int(sid),
+            ),
         )
         attempted.add(semester_id)
         # The authenticated account path is deliberately not copied into public data.
         url = f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{semester_id}"
         context = {"semester_id": semester_id}
         try:
-            payload = await fetch_jw_courses_json(session, semester_id)
-        except (
-            httpx.TimeoutException,
-            httpx.NetworkError,
-            httpx.RemoteProtocolError,
-            httpx.HTTPStatusError,
-        ) as error:
-            if isinstance(
-                error, httpx.HTTPStatusError
-            ) and error.response.status_code not in {502, 504}:
-                raise
+            room_types = roster_room_types.get(semester_id)
+            if room_types is None:
+                room_types = _parse_room_types(
+                    await fetch_jw_courses_json(session, semester_id)
+                )
+        except UPSTREAM_UNAVAILABLE as error:
+            message = unavailable_error(error)
             store.record_fetch(
                 source=ROOM_TYPE_SOURCE,
                 method="GET",
                 url=url,
                 context=context,
                 ok=False,
-                error=(
-                    f"HTTP {error.response.status_code}"
-                    if isinstance(error, httpx.HTTPStatusError)
-                    else type(error).__name__
-                ),
+                error=message,
             )
             continue
-        room_types = _parse_room_types(payload)
-        fetch_id = store.record_fetch(
-            source=ROOM_TYPE_SOURCE, method="GET", url=url, context=context
+        store.delete_source_fetches(
+            ROOM_TYPE_SOURCE, context=f"semester_id={semester_id}"
         )
-        if room_types:
-            table = store.table("jw_room_types")
-            statement = sqlite_insert(table)
-            store.session.execute(
-                statement.on_conflict_do_update(
-                    index_elements=[table.c.id, table.c.semester_id],
-                    set_={
-                        key: statement.excluded[key]
-                        for key in ("code", "nameZh", "nameEn", "fetch_id")
-                    },
-                ),
-                [
-                    {
-                        "id": item.id,
-                        "semester_id": semester_id,
-                        "code": item.code,
-                        "nameZh": item.nameZh,
-                        "nameEn": item.nameEn,
-                        "fetch_id": fetch_id,
-                    }
-                    for item in room_types
-                ],
-            )
+        _store_room_types(store, semester_id, room_types)
     store.put_metadata({"jw_room_types_status": "complete"})
 
 
@@ -382,9 +512,7 @@ def _write_profiles(
     )
 
 
-async def refresh_jw_profiles(session: RequestSession, store: SQLiteModelStore):
-    now = datetime.now(UTC)
-    terms = await fetch_jw_semesters(session)
+def _register_profile_tables(store: SQLiteModelStore) -> None:
     for table in (COURSES, LESSONS):
         store.register_table(
             table,
@@ -400,88 +528,263 @@ async def refresh_jw_profiles(session: RequestSession, store: SQLiteModelStore):
                 nullable=False,
             ),
         )
-    metadata = store.table("metadata")
-    failures = []
-    oldest_first = terms[::-1]
-    semester_ids = [semester_id for semester_id, _ in oldest_first]
-    for index, (semester_id, name) in enumerate(oldest_first):
-        key = f"jw_catalog_semester_{semester_id}"
-        saved = store.session.scalar(
-            select(metadata.c.value).where(metadata.c.key == key)
-        )
-        previous = json.loads(saved) if saved is not None else {}
-        timestamp = previous.get("fetched_at")
-        if timestamp and (
-            timestamp[:10] == now.date().isoformat()
-            or previous.get("ended")
-            and not refresh_due(key, timestamp, now)
+
+
+@dataclass(frozen=True, slots=True)
+class _SemesterRequest:
+    id: str
+    name: str
+    profiles_due: bool
+    schedule_due: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _SemesterResult:
+    request: _SemesterRequest
+    ended: bool = False
+    room_types: list[RoomType] | None = None
+    courses: list[dict[str, Any]] | None = None
+    lessons: list[dict[str, Any]] | None = None
+    chunks: list[JwWsScheduleTableDatumResponse] | None = None
+    roster_error: str | None = None
+    schedule_error: str | None = None
+
+
+def _expected_chunk_count(metadata: Mapping[str, str], term: str) -> int | None:
+    value = metadata.get(expected_jw_chunks_key(term))
+    return int(value) if value is not None and value.isdecimal() else None
+
+
+def _ended_by_name(name: str, now: datetime) -> bool:
+    return name[:4].isdecimal() and int(name[:4]) < now.year
+
+
+def _schedule_complete(
+    metadata: Mapping[str, str], term: str, receipts: list[SemesterFetch]
+) -> bool:
+    expected = _expected_chunk_count(metadata, term)
+    return expected is not None and complete_jw_chunks(receipts, expected)
+
+
+def _schedule_fresh(
+    metadata: Mapping[str, str], term: str, receipts: list[SemesterFetch], now: datetime
+) -> bool:
+    if not _schedule_complete(metadata, term, receipts):
+        return False
+    if receipts:
+        return all(item.is_fresh(now) for item in receipts)
+    timestamp = metadata.get(f"jw_schedule_fetched_at_{term}")
+    return timestamp is not None and within_cache_age(timestamp, now)
+
+
+def _lesson_ids_for_term(rows: list[dict[str, Any]], term: str) -> list[int]:
+    ids = []
+    for row in rows:
+        lesson_id = row.get("id")
+        if type(lesson_id) is not int or lesson_id <= 0:
+            raise ValueError("JW returned an invalid lesson ID")
+        if (row.get("semester") or {}).get("id") != int(term):
+            raise ValueError("JW lesson belongs to a different semester")
+        ids.append(lesson_id)
+    if len(ids) != len(set(ids)):
+        raise ValueError("JW returned duplicate lesson IDs")
+    return sorted(ids)
+
+
+def _profiles(
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    courses = {}
+    lessons = []
+    for row in rows:
+        course = row["course"]
+        if (
+            type(course.get("id")) is not int
+            or course["id"] <= 0
+            or any(
+                not isinstance(item.get("code"), str) or not item["code"].strip()
+                for item in (row, course)
+            )
         ):
-            continue
+            raise ValueError("JW returned an invalid lesson/course identity")
+        courses[course["id"]] = _profile(course)
+        lessons.append(_profile(course, row))
+    return list(courses.values()), lessons
+
+
+async def _collect_semester(
+    session: RequestSession,
+    contracts: ObservedContractCollector,
+    request: _SemesterRequest,
+    now: datetime,
+) -> _SemesterResult:
+    try:
+        roster = await fetch_jw_courses_json(session, request.id)
+    except UPSTREAM_UNAVAILABLE as error:
+        return _SemesterResult(request, roster_error=unavailable_error(error))
+    rows = roster["data"]
+    lesson_ids = _lesson_ids_for_term(rows, request.id)
+    end = rows[0]["semester"].get("endDate") if rows else None
+    ended = end < now.date().isoformat() if end else _ended_by_name(request.name, now)
+    courses, lessons = _profiles(rows) if request.profiles_due else (None, None)
+    room_types = _parse_room_types(roster)
+    chunks = None
+    schedule_error = None
+    if request.schedule_due:
         try:
-            payload = await fetch_jw_courses_json(session, semester_id)
-            rows = payload["data"]
-            courses = {}
-            lessons = []
-            for row in rows:
-                course = row["course"]
-                for item in (row, course):
-                    if (
-                        type(item.get("id")) is not int
-                        or item["id"] <= 0
-                        or not isinstance(item.get("code"), str)
-                        or not item["code"].strip()
-                    ):
-                        raise ValueError(
-                            "JW returned an invalid lesson/course identity"
-                        )
-                if row.get("semester", {}).get("id") != int(semester_id):
-                    raise ValueError("JW lesson belongs to a different semester")
-                courses[course["id"]] = _profile(course)
-                lessons.append(_profile(course, row))
-            end = (rows[0].get("semester") or {}).get("endDate") if rows else None
-            ended = end < now.date().isoformat() if end else int(name[:4]) < now.year
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
-            failures.append(semester_id)
-            LOGGER.warning(
-                "JW %s retained previous data: %s", name, type(error).__name__
+            chunks = await _fetch_schedule_chunks(
+                session, contracts, request.id, lesson_ids
             )
-            continue
-        with store.transaction():
-            # A failed page leaves this semester's previous snapshot untouched.
-            store.delete_source_fetches(LESSONS, context=f"semester_id={semester_id}")
-            fetch_id = store.record_fetch(
-                source=LESSONS,
-                method="GET",
-                url=f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{semester_id}",
-                context={"semester_id": semester_id},
-            )
-            # A newer course profile can belong to a semester skipped as fresh.
-            _write_profiles(
-                store,
-                COURSES,
-                courses.values(),
-                fetch_id,
-                semester_id,
-                replace_from=semester_ids[: index + 1],
-            )
-            _write_profiles(store, LESSONS, lessons, fetch_id, semester_id)
-            store.put_metadata(
+        except UPSTREAM_UNAVAILABLE as error:
+            schedule_error = unavailable_error(error)
+    return _SemesterResult(
+        request,
+        ended=ended,
+        room_types=room_types,
+        courses=courses,
+        lessons=lessons,
+        chunks=chunks,
+        schedule_error=schedule_error,
+    )
+
+
+def _store_profiles(
+    store: SQLiteModelStore,
+    result: _SemesterResult,
+    now: datetime,
+    replace_from: list[str],
+) -> None:
+    term = result.request.id
+    store.delete_source_fetches(LESSONS, context=f"semester_id={term}")
+    fetch_id = store.record_fetch(
+        source=LESSONS,
+        method="GET",
+        url=f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{term}",
+        context={"semester_id": term},
+    )
+    _write_profiles(
+        store, COURSES, result.courses or [], fetch_id, term, replace_from=replace_from
+    )
+    _write_profiles(store, LESSONS, result.lessons or [], fetch_id, term)
+    store.put_metadata(
+        {
+            f"jw_catalog_semester_{term}": json.dumps(
                 {
-                    key: json.dumps(
-                        {"fetched_at": now.isoformat(), "ended": ended, "name": name}
-                    )
+                    "fetched_at": now.isoformat(),
+                    "ended": result.ended,
+                    "name": result.request.name,
                 }
             )
-        LOGGER.info("JW %s: %s lessons, %s courses", name, len(rows), len(courses))
-    with store.transaction():
-        store.put_metadata(
-            {
-                "jw_catalog_updated_at": now.isoformat(),
-                "jw_catalog_semester_count": len(terms),
-                "jw_catalog_failed_semesters": ",".join(failures),
-            }
+        }
+    )
+    LOGGER.info(
+        "JW %s: %s lessons, %s courses",
+        result.request.name,
+        len(result.lessons or []),
+        len(result.courses or []),
+    )
+
+
+async def refresh_jw(
+    session: RequestSession,
+    store: SQLiteModelStore,
+    *,
+    verify_upstream_contract: bool = False,
+    contracts: ObservedContractCollector | None = None,
+) -> None:
+    contracts = contracts or ObservedContractCollector()
+    _register_profile_tables(store)
+    store.register_response_model(
+        table_name=JW_SCHEDULES, response_model=JwWsScheduleTableDatumResponse
+    )
+    now = datetime.now(UTC)
+    terms = (await fetch_jw_semesters(session))[::-1]
+    term_ids = [term for term, _ in terms]
+    oldest_positions = {term: index for index, term in enumerate(term_ids, 1)}
+    previous = semester_fetches(store, JW_SCHEDULES)
+    metadata = read_metadata(store, "jw_catalog_semester_", "jw_schedule_")
+    requests = []
+    for term, name in terms:
+        profile = json.loads(metadata.get(f"jw_catalog_semester_{term}", "{}"))
+        last_profile = profile.get("fetched_at")
+        ended = profile.get("ended", _ended_by_name(name, now))
+        profiles_due = not last_profile or (
+            last_profile[:10] != now.date().isoformat()
+            and (
+                not ended
+                or refresh_due(f"jw_catalog_semester_{term}", last_profile, now)
+            )
         )
-    if failures:
-        raise RuntimeError(
-            f"JW profile refresh failed for semesters: {', '.join(failures)}"
+        schedule_due = (
+            verify_upstream_contract
+            or not ended
+            or not _schedule_fresh(metadata, term, previous.get(term, []), now)
         )
+        if profiles_due or schedule_due:
+            requests.append(_SemesterRequest(term, name, profiles_due, schedule_due))
+
+    LOGGER.info(
+        "JW discovered %s semesters; refreshing %s timetables and %s profile sets",
+        len(terms),
+        sum(request.schedule_due for request in requests),
+        sum(request.profiles_due for request in requests),
+    )
+
+    async def collect(request: _SemesterRequest) -> _SemesterResult:
+        return await _collect_semester(session, contracts, request, now)
+
+    schedule_failed = set()
+    schedule_refreshed = set()
+    profiles_failed = set()
+    room_types = {}
+    for batch in batched(requests, 3, strict=False):
+        results = await fetch_in_batches(collect, batch, 3, 0)
+        for result in results:
+            term = result.request.id
+            if result.roster_error is not None and result.request.profiles_due:
+                profiles_failed.add(term)
+                LOGGER.warning(
+                    "JW profiles unavailable for semester %s: %s",
+                    term,
+                    result.roster_error,
+                )
+            if result.courses is not None:
+                _store_profiles(store, result, now, term_ids[: oldest_positions[term]])
+            if result.room_types is not None:
+                room_types[term] = result.room_types
+
+            problem = result.roster_error or result.schedule_error
+            receipts = previous.get(term, [])
+            if problem is not None and result.request.schedule_due:
+                schedule_failed.add(term)
+                if not _schedule_complete(metadata, term, receipts):
+                    store.delete_fetches([receipt.id for receipt in receipts])
+                    store.record_fetch(
+                        source=JW_SCHEDULES,
+                        method="POST",
+                        url=JW_SCHEDULE_TABLE_URL,
+                        context={"semester_id": term},
+                        ok=False,
+                        error=problem,
+                    )
+                LOGGER.warning(
+                    "JW schedule unavailable for semester %s: %s", term, problem
+                )
+            if result.chunks is not None:
+                _store_schedule(store, term, receipts, result.chunks, now)
+                schedule_refreshed.add(term)
+
+    await ensure_room_types(session=session, store=store, roster_room_types=room_types)
+    store.put_metadata(
+        {
+            "jw_catalog_updated_at": now.isoformat(),
+            "jw_catalog_semester_count": len(terms),
+            "jw_catalog_failed_semesters": semester_id_list(profiles_failed),
+            "jw_schedule_chunk_size": JW_SCHEDULE_CHUNK_SIZE,
+            "jw_schedule_min_semester_id": 1,
+            "jw_schedule_selected_semester_count": len(terms),
+            "jw_schedule_skipped_legacy_semester_count": 0,
+            "jw_schedule_refreshed_semester_ids": semester_id_list(schedule_refreshed),
+            "jw_schedule_failed_semester_ids": semester_id_list(schedule_failed),
+        }
+    )

@@ -6,13 +6,23 @@ on:
   push:
     branches:
       - master
+    paths:
+      - .github/workflows/build.yml
+      - .python-version
+      - blackboard-config.yaml
+      - main.py
+      - pyproject.toml
+      - uv.lock
+      - src/**
+      - static/**
+      - tools/**
   workflow_dispatch:
     inputs:
       platform:
         description: "Collector to rehearse (single collectors do not publish)"
         type: choice
         default: all
-        options: [all, academic, jw, young, blackboard]
+        options: [all, catalog, jw, young, blackboard]
   repository_dispatch:
     types: [retry_job]
 
@@ -21,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: static-update
+  group: ${{ github.ref == 'refs/heads/master' && 'static-update' || format('static-update-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -30,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.platform && inputs.platform != 'all' && format('["{0}"]', inputs.platform) || '["academic","jw","young","blackboard"]') }}
+        platform: ${{ fromJSON(inputs.platform && inputs.platform != 'all' && format('["{0}"]', inputs.platform) || '["catalog","jw","young","blackboard"]') }}
     runs-on: ubuntu-24.04
     # A cold run includes all school semesters and bounded historical exam requests.
     timeout-minutes: 90
@@ -56,61 +66,66 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ms-playwright-${{ runner.os }}-patchright-${{ steps.patchright.outputs.version }}
       - name: Install dependencies
-        env:
-          PLATFORM: ${{ matrix.platform }}
         run: |
           uv sync --frozen --no-dev
           uv run --no-dev patchright install chromium
-      - name: Restore previous platform or Pages cache
+      - name: Restore collector cache
+        if: matrix.platform != 'young'
         env:
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          mapfile -t run_ids < <(
-            if [ "$GITHUB_REF_NAME" != master ] && [ "$PLATFORM" != academic ]; then
-              gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
-                --branch "$GITHUB_REF_NAME" --limit 20 --json databaseId,conclusion \
-                --jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")][:3][].databaseId'
-            fi
-            gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
-              --branch master --limit 50 --json databaseId,conclusion \
-              --jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")][:7][].databaseId'
-          )
-          if [ "${#run_ids[@]}" -eq 0 ]; then
-            echo "No previous successful build artifact found"
-            exit 0
-          fi
-
           mkdir -p build
+          mapfile -t run_ids < <(
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
+              --branch master --limit 30 --json databaseId,conclusion \
+              --jq '[.[] | select(.conclusion == "success")][:10][].databaseId'
+          )
           for run_id in "${run_ids[@]}"; do
-            platform_cache="$RUNNER_TEMP/platform-$run_id"
-            if [ "$PLATFORM" != academic ] &&
-              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-                --name "static-$PLATFORM" --dir "$platform_cache" &&
-              test -s "$platform_cache/life-ustc-static.sqlite" &&
-              python -c 'import json,sys; rows=list(json.load(open(sys.argv[1]))["builders"].values()); sys.exit(not rows or any(r["status"] != "ok" for r in rows))' "$platform_cache/build-status.json"; then
-              cp "$platform_cache/life-ustc-static.sqlite" build/
-              echo "Restored $PLATFORM cache from $run_id"
-              exit 0
-            fi
-            rm -rf /tmp/previous-pages
-            mkdir -p /tmp/previous-pages
-            if gh run download "$run_id" \
-              --repo "$GITHUB_REPOSITORY" \
-              --name github-pages \
-              --dir /tmp/previous-pages &&
-              test -f /tmp/previous-pages/artifact.tar; then
-              mkdir -p /tmp/previous-pages/unpacked
-              if tar -xf /tmp/previous-pages/artifact.tar -C /tmp/previous-pages/unpacked && \
-                uv run --no-dev python -m tools.pages_snapshot restore /tmp/previous-pages/unpacked build; then
-                echo "Restored previous build artifact $run_id"
+            cache="$RUNNER_TEMP/cache-$run_id"
+            if [ "$PLATFORM" = blackboard ]; then
+              if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+                --name static-collector-cache --dir "$cache" && \
+                test -s "$cache/blackboard-cache.json"; then
+                mv "$cache/blackboard-cache.json" build/
                 exit 0
               fi
+              if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+                --name static-blackboard --dir "$cache/blackboard" && \
+                test -s "$cache/blackboard/life-ustc-static.sqlite" && \
+                uv run --no-dev python -m tools.platform_snapshots blackboard-cache \
+                  "$cache/blackboard/life-ustc-static.sqlite" build; then
+                exit 0
+              fi
+              continue
             fi
-            echo "::warning title=Previous build cache unavailable::Artifact from run $run_id could not be restored"
+            if [ "$PLATFORM" = jw ] && \
+              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+                --name static-collector-cache --dir "$cache" && \
+              test -f "$cache/jw-cache-ready" && \
+              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+                --name static-jw --dir "$cache/jw" && \
+              test -s "$cache/jw/life-ustc-static.sqlite" && \
+              jq -e '.builders.jw.status == "ok"' "$cache/jw/build-status.json" >/dev/null; then
+              mv "$cache/jw/life-ustc-static.sqlite" build/
+              exit 0
+            fi
+            if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --name github-pages --dir "$cache/pages" && \
+              test -f "$cache/pages/artifact.tar" && \
+              mkdir -p "$cache/unpacked" && \
+              tar -xf "$cache/pages/artifact.tar" -C "$cache/unpacked" && \
+              uv run --no-dev python -m tools.pages_snapshot restore "$cache/unpacked" "$cache/restored"; then
+              mv "$cache/restored/life-ustc-static.sqlite" build/
+              echo "Restored $PLATFORM from run $run_id"
+              if [ "$PLATFORM" = catalog ]; then
+                printf '%s\n' "$run_id" > build/previous-run-id
+              fi
+              exit 0
+            fi
           done
-          echo "::warning title=Incremental cache unavailable::No recent successful Pages artifact could be restored; running a full rebuild"
+          echo "No previous $PLATFORM cache available"
       - name: Collect platform
         continue-on-error: true
         env:
@@ -149,11 +164,36 @@ jobs:
       - name: Download platform results
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: static-*
+          pattern: static-{catalog,jw,young,blackboard}
           path: parts/
-      - name: Merge platform snapshots
+      - name: Assemble SQLite
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          uv run --no-dev python -m tools.platform_snapshots merge parts build
+          set -euo pipefail
+          result=0
+          uv run --no-dev python -m tools.platform_snapshots merge parts build || result=$?
+          if [ "$result" -eq 75 ]; then
+            read -r previous_run < parts/static-catalog/previous-run-id
+            prior="$RUNNER_TEMP/previous-pages"
+            gh run download "$previous_run" --repo "$GITHUB_REPOSITORY" \
+              --name github-pages --dir "$prior"
+            mkdir -p "$prior/unpacked"
+            tar -xf "$prior/artifact.tar" -C "$prior/unpacked"
+            uv run --no-dev python -m tools.pages_snapshot restore "$prior/unpacked" "$prior/restored"
+            uv run --no-dev python -m tools.platform_snapshots merge parts build \
+              --previous "$prior/restored/life-ustc-static.sqlite"
+          else
+            exit "$result"
+          fi
+      - name: Cache collector state
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-collector-cache
+          path: |
+            build/blackboard-cache.json
+            build/jw-cache-ready
+          retention-days: 7
       - name: Copy static assets
         run: |
           cp -R static/. build/
@@ -174,6 +214,7 @@ jobs:
           uv run --no-dev python tools/verify_build.py
       - name: Prepare Pages artifact
         run: |
+          rm -f build/blackboard-cache.json build/jw-cache-ready
           uv run --no-dev python -m tools.pages_snapshot prepare build "$RUNNER_TEMP/static-pages"
       - name: Upload static files as artifact
         id: deployment

@@ -452,12 +452,15 @@ async def refresh_catalog_semester_details(
     store: SQLiteModelStore,
     *,
     semester_ids: Collection[int] | None = None,
+    semester_response: TeachSemesterListResponse | None = None,
 ) -> None:
     now = datetime.now(UTC)
     today = now.astimezone(TIME_ZONE).date()
-    response = TeachSemesterListResponse.model_validate(
-        await _get(session, SEMESTER_LIST_URL)
-    )
+    response = semester_response
+    if response is None:
+        response = TeachSemesterListResponse.model_validate(
+            await _get(session, SEMESTER_LIST_URL)
+        )
     terms, seen = {}, set()
     for term in response.root or ():
         if term.id is None or term.id <= 0 or term.id in seen:
@@ -474,21 +477,6 @@ async def refresh_catalog_semester_details(
     curriculum, verified = _stored_indexes(store, CATALOG_LESSONS)
     public, _ = _stored_indexes(store, CATALOG_PUBLIC_LESSONS)
     cached = {**curriculum, **public}
-    metadata_table = store.table("metadata")
-    metadata = dict(
-        store.session.execute(
-            select(metadata_table.c.key, metadata_table.c.value).where(
-                metadata_table.c.key.op("GLOB")("curriculum_*")
-            )
-        ).all()
-    )
-    covered = set(metadata.get("curriculum_successful_semester_ids", "").split(","))
-    covered -= set(metadata.get("curriculum_unavailable_semester_ids", "").split(","))
-    if metadata.get("curriculum_fetch_status") not in {
-        "complete",
-        "partial_sources_unavailable",
-    }:
-        verified.clear()
     if semester_ids is not None:
         if not semester_ids:
             raise ValueError("At least one explicit semester ID is required")
@@ -512,11 +500,7 @@ async def refresh_catalog_semester_details(
         raise ValueError("Public semester index provided no active or cached semesters")
     failures = []
     for term in sorted(selected, key=lambda row: (row.start, row.id), reverse=True):
-        signature = (
-            _signature(curriculum[term.id])
-            if term.id in verified and str(term.id) in covered
-            else None
-        )
+        signature = _signature(curriculum[term.id]) if term.id in verified else None
         try:
             if await _refresh_term(
                 session,
