@@ -63,6 +63,10 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
             requests.append(request)
             if request.url.path == "/private/redirect":
                 return httpx.Response(302, headers={"location": child_url})
+            if str(request.url) == login_url:
+                return httpx.Response(
+                    200, headers={"set-cookie": "issued=test; Path=/private; Secure"}
+                )
             return httpx.Response(200)
 
         self.passport.context = self.page.context
@@ -117,7 +121,7 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
                 set(),
                 set(),
                 set(),
-                {"host=test", "domain=test"},
+                {"host=test", "domain=test", "issued=test"},
                 {"domain=test"},
             ],
         )
