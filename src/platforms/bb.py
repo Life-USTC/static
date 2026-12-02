@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from contextlib import AsyncExitStack, ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -52,8 +53,8 @@ from src.models.blackboard import (
     BlackboardPage,
     BlackboardResource,
 )
-from src.platforms.passport import USTCSession
-from src.school_core import resource_url, source_url
+from src.platforms.passport import USTCSession, _callback_url, _service_redirects
+from src.school_core import decide, resource_url, source_url
 from src.sqlite_store import SNAPSHOT_FILENAME, SQLiteModelStore
 from src.utils.blackboard_html import (
     classify_page,
@@ -86,6 +87,8 @@ USER_AGENT = (
 )
 
 _HTML_INSPECT_BYTES = 256 * 1024
+_BLACKBOARD_HOST = "www.bb.ustc.edu.cn"
+_NETWORK_GATE = "/nginx_auth"
 
 
 @dataclass(frozen=True)
@@ -758,6 +761,48 @@ def _store_results(
     return counts
 
 
+def _is_blackboard_https(url: httpx.URL) -> bool:
+    return (
+        url.scheme == "https"
+        and url.host == _BLACKBOARD_HOST
+        and url.port is None
+        and not url.userinfo
+    )
+
+
+async def _blackboard_gateway_http(
+    client: httpx.AsyncClient, *, entry: FetchedPage
+) -> bool:
+    if not (
+        _is_blackboard_https(httpx.URL(entry.requested_url))
+        and _is_blackboard_https(httpx.URL(entry.final_url))
+    ):
+        return False
+
+    gate = (await _service_redirects(client, entry.final_url, _BLACKBOARD_HOST))[-1]
+    if gate.status_code != 200:
+        return False
+    try:
+        link = await decide(
+            "blackboard.gateway_login", {"url": str(gate.url), "html": gate.text}
+        )
+    except ValueError:
+        return False
+    if not link or not _is_blackboard_https(httpx.URL(link)):
+        return False
+
+    callback = (await _service_redirects(client, link, _BLACKBOARD_HOST))[-1]
+    if callback.status_code != 200 or not _is_blackboard_https(callback.url):
+        return False
+    verified = (
+        await _service_redirects(client, entry.requested_url, _BLACKBOARD_HOST)
+    )[-1]
+    return await decide(
+        "blackboard.gateway_complete",
+        {"url": _callback_url(verified.url), "status": verified.status_code},
+    )
+
+
 async def collect_blackboard(
     config: BlackboardConfig | None = None,
     *,
@@ -775,22 +820,30 @@ async def collect_blackboard(
         entry = await session.fetch_page(
             await resource_url("blackboard.entry", {"base_url": config.base_url})
         )
-        needs_gateway = "/nginx_auth" in entry.final_url
+        final_url = httpx.URL(entry.final_url)
+        needs_gateway = _is_blackboard_https(final_url) and (
+            final_url.path == _NETWORK_GATE
+            or final_url.path.startswith(f"{_NETWORK_GATE}/")
+        )
         if needs_gateway:
             # Authenticate the university network gate and retain guest access
             # for Blackboard itself.
-            school = await resources.enter_async_context(
-                USTCSession(after_login_services=False)
-            )
-            page = school.page
-            assert page is not None
-            await page.goto(entry.final_url, wait_until="domcontentloaded")
-            await page.get_by_role("link", name="登录", exact=True).click()
-            await page.wait_for_url(
-                re.compile(r"^https://www\.bb\.ustc\.edu\.cn/(?!nginx_auth)"),
-                wait_until="domcontentloaded",
-            )
-            await school.sync_cookies_from_page()
+            passport = USTCSession(after_login_services=False)
+            school = await resources.enter_async_context(passport)
+            if not await passport._try_service_http(
+                "Blackboard gateway",
+                partial(_blackboard_gateway_http, entry=entry),
+                school.client,
+            ):
+                page = school.page
+                assert page is not None
+                await page.goto(entry.final_url, wait_until="domcontentloaded")
+                await page.get_by_role("link", name="登录", exact=True).click()
+                await page.wait_for_url(
+                    re.compile(r"^https://www\.bb\.ustc\.edu\.cn/(?!nginx_auth)"),
+                    wait_until="domcontentloaded",
+                )
+                await school.sync_cookies_from_page()
             if session._owns_client:
                 await session.client.aclose()
             session.client = school.client
