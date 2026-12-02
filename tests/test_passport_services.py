@@ -1,5 +1,6 @@
 import os
 import unittest
+from functools import partial
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -52,6 +53,74 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
         self.page = MagicMock(spec=Page)
         self.page.context = MagicMock(spec=BrowserContext)
         self.passport.page = self.page
+
+    async def test_http_client_preserves_browser_cookie_scope(self) -> None:
+        requests: list[httpx.Request] = []
+        login_url = "https://auth.example.test/private"
+        child_url = "https://child.auth.example.test/private"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.path == "/private/redirect":
+                return httpx.Response(302, headers={"location": child_url})
+            return httpx.Response(200)
+
+        self.passport.context = self.page.context
+        self.page.evaluate.return_value = "test"
+        browser_cookie = {
+            "name": "host",
+            "value": "test",
+            "domain": "auth.example.test",
+            "path": "/private",
+            "secure": True,
+            "expires": -1,
+        }
+        self.page.context.cookies.return_value = [
+            browser_cookie,
+            dict(browser_cookie, name="domain", domain=".example.test"),
+            dict(browser_cookie, name="expired", expires=1),
+            dict(browser_cookie, name="partitioned", partitionKey="https://other.test"),
+            dict(browser_cookie, name="missing_domain", domain=""),
+        ]
+        with patch(
+            "src.platforms.passport.httpx.AsyncClient",
+            partial(httpx.AsyncClient, transport=httpx.MockTransport(handler)),
+        ):
+            client = await self.passport._create_http_client()
+
+        async def unsuccessful_callback(client: httpx.AsyncClient) -> bool:
+            client.cookies.set("partial", "test", domain="auth.example.test")
+            return False
+
+        async with client:
+            await client.get(login_url)
+            await client.get("http://auth.example.test/private")
+            await client.get("https://auth.example.test/private-not-in-scope")
+            await client.get("https://outside.test/private")
+            self.assertFalse(
+                await self.passport._try_service_http(
+                    "Fixture", unsuccessful_callback, client
+                )
+            )
+            await client.get(login_url + "/redirect")
+
+        self.assertEqual(str(requests[-1].url), child_url)
+        self.assertEqual(
+            [
+                set(request.headers["cookie"].split("; "))
+                if "cookie" in request.headers
+                else set()
+                for request in requests
+            ],
+            [
+                {"host=test", "domain=test"},
+                set(),
+                set(),
+                set(),
+                {"host=test", "domain=test"},
+                {"domain=test"},
+            ],
+        )
 
     async def test_http_callbacks_use_passport_cookie_and_keep_service_sessions(
         self,
