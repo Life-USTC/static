@@ -6,9 +6,10 @@ import os
 import re
 import signal
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from enum import Enum, auto
+from http.cookiejar import Cookie
 from time import monotonic, time
 
 import httpx
@@ -36,6 +37,11 @@ JW_USER_URL = re.compile(
     r"^https://jw\.ustc\.edu\.cn/for-std/course-select/(?:[^/?#]+/)*\d+(?:[/?#]|$)"
 )
 _OTP_COMPLETION_SECONDS = 30
+_SERVICE_HTTP_TIMEOUT_SECONDS = 10
+_PASSPORT_HOSTS = {"id.ustc.edu.cn", "passport.ustc.edu.cn"}
+_CATALOG_HOST = "catalog.ustc.edu.cn"
+_CATALOG_AUTH_COOKIE = "ustc_cas_auth"
+_JW_HOST = "jw.ustc.edu.cn"
 
 
 class _LoginStep(Enum):
@@ -66,6 +72,84 @@ def _create_request_http_client(
             "user-agent": user_agent,
         },
     )
+
+
+async def _service_redirects(
+    client: httpx.AsyncClient, url: str, service_host: str
+) -> list[httpx.Response]:
+    allowed_hosts = _PASSPORT_HOSTS | {service_host}
+    responses = [await client.get(url, follow_redirects=False)]
+    for _ in range(client.max_redirects):
+        request = responses[-1].next_request
+        if request is None:
+            break
+        target = request.url
+        if (
+            target.scheme != "https"
+            or target.host not in allowed_hosts
+            or target.port is not None
+            or target.userinfo
+        ):
+            break
+        responses.append(await client.send(request, follow_redirects=False))
+    return responses
+
+
+def _is_catalog_auth_cookie(cookie: Cookie) -> bool:
+    return (
+        cookie.name == _CATALOG_AUTH_COOKIE
+        and cookie.domain.removeprefix(".") in {_CATALOG_HOST, "ustc.edu.cn"}
+        and cookie.path == "/"
+        and bool(cookie.value)
+        and not cookie.is_expired()
+    )
+
+
+async def _catalog_service_http(client: httpx.AsyncClient) -> bool:
+    responses = await _service_redirects(client, CATALOG_SSO_URL, _CATALOG_HOST)
+    final = responses[-1]
+    issued_session = any(
+        response.url.host == _CATALOG_HOST
+        and response.url.path == "/ustc_cas_login"
+        and response.is_redirect
+        and any(_is_catalog_auth_cookie(cookie) for cookie in response.cookies.jar)
+        for response in responses[:-1]
+    )
+    retained_session = any(
+        _is_catalog_auth_cookie(cookie) for cookie in client.cookies.jar
+    )
+    authenticated = (
+        final.status_code == 200
+        and final.url.host == _CATALOG_HOST
+        and final.url.path == "/"
+        and issued_session
+        and retained_session
+    )
+    if not authenticated:
+        logging.getLogger(__name__).info(
+            "Catalog callback received %s after %d redirects "
+            "(service=%s, issued=%s, retained=%s)",
+            final.status_code,
+            len(responses) - 1,
+            final.url.host == _CATALOG_HOST,
+            issued_session,
+            retained_session,
+        )
+    return authenticated
+
+
+async def _jw_service_http(client: httpx.AsyncClient) -> bool:
+    response = (await _service_redirects(client, JW_SSO_URL, _JW_HOST))[-1]
+    if (
+        response.status_code != 200
+        or response.url.host != _JW_HOST
+        or response.url.path.rstrip("/") in {"/login", "/ucas-sso/login"}
+    ):
+        return False
+    if JW_USER_URL.match(str(response.url)):
+        return True
+    response = (await _service_redirects(client, JW_COURSE_SELECT_URL, _JW_HOST))[-1]
+    return response.status_code == 200 and bool(JW_USER_URL.match(str(response.url)))
 
 
 async def _install_chromium() -> None:
@@ -142,14 +226,15 @@ class USTCSession:
             self.resources.push_async_callback(self.page.close)
             self.page.set_default_timeout(self.timeout_ms)
             await self._login()
-            if self.after_login_services:
-                await self._after_login()
             client = await self.resources.enter_async_context(
                 await self._create_http_client()
             )
-            return RequestSession(
+            session = RequestSession(
                 client=client, page=self.page, timeout_ms=self.timeout_ms
             )
+            if self.after_login_services:
+                await self._after_login(session)
+            return session
         except BaseException:
             await self.resources.aclose()
             raise
@@ -325,16 +410,59 @@ class USTCSession:
             reraise=True,
         )(attempt)
 
-    async def _after_login(self):
-        if self.catalog_login:
+    async def _try_service_http(
+        self,
+        label: str,
+        authenticate: Callable[[httpx.AsyncClient], Awaitable[bool]],
+        client: httpx.AsyncClient,
+    ) -> bool:
+        started = monotonic()
+        previous_cookies = httpx.Cookies(client.cookies)
+        try:
+            async with asyncio.timeout(
+                min(self.timeout_ms / 1000, _SERVICE_HTTP_TIMEOUT_SECONDS)
+            ):
+                if await authenticate(client):
+                    self.logger.info(
+                        "%s sign-in completed over HTTP in %.1fs",
+                        label,
+                        monotonic() - started,
+                    )
+                    return True
+        except (httpx.InvalidURL, httpx.RequestError, TimeoutError) as error:
+            self.logger.info(
+                "%s HTTP sign-in interrupted: %s", label, type(error).__name__
+            )
+        client.cookies = previous_cookies
+        self.logger.info(
+            "%s HTTP sign-in fell back to the browser after %.1fs",
+            label,
+            monotonic() - started,
+        )
+        return False
+
+    async def _after_login(self, session: RequestSession | None = None) -> None:
+        if self.catalog_login and (
+            session is None
+            or not await self._try_service_http(
+                "Catalog", _catalog_service_http, session.client
+            )
+        ):
             async with self._authentication_time("Catalog") as deadline:
                 await self.page.goto(CATALOG_SSO_URL, wait_until="domcontentloaded")
                 await self._finish_login(
                     r"^https://catalog\.ustc\.edu\.cn/(?!ustc_cas_login)", deadline
                 )
-        if self.jw_login:
+            if session is not None:
+                await session.sync_cookies_from_page()
+        if self.jw_login and (
+            session is None
+            or not await self._try_service_http("JW", _jw_service_http, session.client)
+        ):
             async with self._authentication_time("JW") as deadline:
                 await self._login_jw(deadline)
+            if session is not None:
+                await session.sync_cookies_from_page()
 
     async def _login_jw(self, deadline: asyncio.Timeout) -> None:
         await self.page.goto(JW_COURSE_SELECT_URL, wait_until="domcontentloaded")
