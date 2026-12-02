@@ -44,6 +44,7 @@ def _create_request_http_client(
     return httpx.AsyncClient(
         cookies=cookies.jar,
         follow_redirects=True,
+        timeout=school_timeout_ms() / 1000,
         trust_env=False,
         limits=httpx.Limits(max_connections=3, max_keepalive_connections=3),
         event_hooks={"request": [apply_cookie_scope]},
@@ -145,13 +146,24 @@ async def _jw_service_http(client: httpx.AsyncClient) -> bool:
     host = (await decide("passport.browser"))["jw_host"]
 
     async def check(operation: str) -> str:
-        response = (
-            await _service_redirects(client, await resource_url(operation), host)
-        )[-1]
-        return await decide(
+        responses = await _service_redirects(
+            client, await resource_url(operation), host
+        )
+        response = responses[-1]
+        result = await decide(
             "passport.jw_callback",
             {"status": response.status_code, "url": _callback_url(response.url)},
         )
+        if result != "complete":
+            logging.getLogger(__name__).info(
+                "JW callback %s received %s after %d redirects (service=%s, result=%s)",
+                operation,
+                response.status_code,
+                len(responses) - 1,
+                response.url.host == host,
+                result,
+            )
+        return result
 
     result = await check("jw.sso")
     if result == "course_select":
@@ -211,8 +223,13 @@ class USTCSession:
                         monotonic() - started,
                     )
                     return True
-        except (httpx.InvalidURL, httpx.RequestError, TimeoutError):
-            pass
+        except (httpx.InvalidURL, httpx.RequestError, TimeoutError) as error:
+            self.logger.info(
+                "%s sign-in failed over HTTP in %.1fs (%s)",
+                label,
+                monotonic() - started,
+                type(error).__name__,
+            )
         return False
 
     async def _after_login(self, session: RequestSession) -> None:

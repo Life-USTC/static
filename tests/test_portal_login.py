@@ -46,6 +46,7 @@ class PortalLoginTest(unittest.IsolatedAsyncioTestCase):
 
         def handle(request):
             calls.append(request)
+            self.assertEqual(request.extensions["timeout"]["read"], 7.0)
             if request.url.host == "i.ustc.edu.cn":
                 self.assertEqual(request.url.params["token"], "synthetic")
                 return httpx.Response(
@@ -94,11 +95,23 @@ class PortalLoginTest(unittest.IsolatedAsyncioTestCase):
                 cookies=httpx.Cookies(), user_agent="fixture"
             )
         async with client:
-            await login(client, "synthetic", "graduate", 5000)
+            await login(client, "synthetic", "graduate", 7000)
             cookie = next(iter(client.cookies.jar))
             self.assertFalse(cookie.domain_specified)
             self.assertEqual(cookie.path, "/cas/")
         self.assertEqual(len(calls), 5)
+
+    async def test_transport_timeout_is_distinct_from_token_rejection(self):
+        def handle(request):
+            raise httpx.ReadTimeout("private upstream URL", request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            with self.assertRaises(RuntimeError) as caught:
+                await login(client, "private-token", "graduate", 7000)
+        self.assertIn("bootstrap", str(caught.exception))
+        self.assertIn("deadline exceeded", str(caught.exception))
+        self.assertNotIn("private", str(caught.exception))
+        self.assertNotIn("replace USTC_PORTAL_TOKEN", str(caught.exception))
 
     async def test_expired_token_and_external_redirect_fail(self):
         for external in (False, True):
