@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
 import unittest
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
-from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
+from src.http import RequestSession
 from src.models.blackboard import (
     ACCESS_AUTH_REQUIRED,
     ACCESS_MODE_GUEST,
@@ -41,6 +43,7 @@ from src.platforms.bb import (
     load_previous_resources,
     make_blackboard,
 )
+from src.platforms.passport import USTCSession
 from src.sqlite_store import SNAPSHOT_FILENAME, SQLiteModelStore
 from src.utils.blackboard_html import (
     classify_page,
@@ -478,6 +481,135 @@ class BlackboardBuilderTest(unittest.IsolatedAsyncioTestCase):
                 apply_blackboard(store, staged)
         finally:
             store.close()
+
+    async def _verify_gateway(self, *, recheck_succeeds: bool) -> None:
+        target = urlencode({"next": f"{BASE_URL}/"})
+        gate_path = f"/nginx_auth/?{target}"
+        gate_link = f"/nginx_auth/login.php?{target}"
+        requests: list[str] = []
+        guest = self._transport()
+
+        def send(request: httpx.Request) -> httpx.Response:
+            cookie = request.headers.get("cookie", "")
+            if request.url.host == "id.ustc.edu.cn":
+                requests.append("passport")
+                self.assertEqual(request.url.path, "/cas/login")
+                self.assertEqual(cookie, "CASTGC=passport")
+                return httpx.Response(
+                    302,
+                    headers={
+                        "location": f"{BASE_URL}/nginx_auth/login.php?ticket=ST-once"
+                    },
+                )
+            self.assertEqual(request.url.host, "www.bb.ustc.edu.cn")
+            self.assertNotIn("CASTGC", cookie)
+            match request.url.path:
+                case "/":
+                    if "network=http" in cookie:
+                        requests.append("recheck")
+                        if recheck_succeeds:
+                            return httpx.Response(200, html="<html>Blackboard</html>")
+                    else:
+                        requests.append("anonymous")
+                    return httpx.Response(302, headers={"location": gate_path})
+                case "/nginx_auth/":
+                    requests.append("gate")
+                    return httpx.Response(
+                        200,
+                        html=f'<a href="{gate_link}">登录</a>',
+                        headers={"set-cookie": "gate_nonce=nonce; Path=/"},
+                    )
+                case "/nginx_auth/login.php":
+                    self.assertIn("gate_nonce=nonce", cookie)
+                    if not request.url.params.get("ticket"):
+                        requests.append("login")
+                        self.assertEqual(request.url.params["next"], f"{BASE_URL}/")
+                        return httpx.Response(
+                            302,
+                            headers={"location": "https://id.ustc.edu.cn/cas/login"},
+                        )
+                    requests.append("callback")
+                    self.assertEqual(request.url.params["ticket"], "ST-once")
+                    return httpx.Response(
+                        200,
+                        html="<html>Network check completed</html>",
+                        headers={"set-cookie": "network=http; Path=/"},
+                    )
+                case _:
+                    granted = "http" if recheck_succeeds else "browser"
+                    self.assertIn(f"network={granted}", cookie)
+                    return guest._handle(request)
+
+        transport = httpx.MockTransport(send)
+        async with (
+            httpx.AsyncClient(transport=transport, follow_redirects=True) as anonymous,
+            httpx.AsyncClient(transport=transport, follow_redirects=True) as authorized,
+        ):
+            authorized.cookies.set("CASTGC", "passport", domain="id.ustc.edu.cn")
+
+            async def open_browser(url, **_):
+                requests.append("browser")
+                self.assertEqual(url, BASE_URL + gate_path)
+                self.assertNotIn("gate_nonce", authorized.cookies)
+                self.assertNotIn("network", authorized.cookies)
+
+            login_link = Mock(click=AsyncMock())
+            browser = Mock(
+                goto=AsyncMock(side_effect=open_browser),
+                get_by_role=Mock(return_value=login_link),
+                wait_for_url=AsyncMock(),
+                context=Mock(
+                    cookies=AsyncMock(
+                        return_value=[
+                            {
+                                "name": "network",
+                                "value": "browser",
+                                "domain": "www.bb.ustc.edu.cn",
+                                "path": "/",
+                            }
+                        ]
+                    )
+                ),
+            )
+            school = RequestSession(client=authorized, page=browser)
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                patch("src.platforms.passport.load_dotenv"),
+                patch.dict(
+                    os.environ,
+                    {
+                        "USTC_PASSPORT_USERNAME": "fixture",
+                        "USTC_PASSPORT_PASSWORD": "fixture",
+                    },
+                ),
+                patch.object(USTCSession, "__aenter__", return_value=school),
+                patch.object(USTCSession, "__aexit__", return_value=None),
+            ):
+                result = await collect_blackboard(
+                    self.config, client=anonymous, download_dir=Path(directory)
+                )
+
+        self.assertTrue(result.courses[COURSE_ID].pages)
+        self.assertEqual(guest.requests[0].url.params["action"], "guest_login")
+        self.assertEqual(
+            requests,
+            ["anonymous", "gate", "gate", "login", "passport", "callback", "recheck"]
+            + ([] if recheck_succeeds else ["gate", "browser"]),
+        )
+        if recheck_succeeds:
+            browser.goto.assert_not_awaited()
+            browser.context.cookies.assert_not_awaited()
+        else:
+            login_link.click.assert_awaited_once()
+            browser.context.cookies.assert_awaited_once()
+
+    async def test_http_gateway_rechecks_anonymous_entry_before_guest_access(
+        self,
+    ) -> None:
+        await self._verify_gateway(recheck_succeeds=True)
+
+    async def test_gateway_html_200_does_not_replace_browser_fallback(self) -> None:
+        await self._verify_gateway(recheck_succeeds=False)
 
     async def test_staged_results_write_pages_resources_and_counters(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
