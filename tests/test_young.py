@@ -305,7 +305,7 @@ class YoungEventRefreshTest(unittest.IsolatedAsyncioTestCase):
                 curriculum_store.close()
 
             await _run_builders(
-                [("curriculum", curriculum_builder, (snapshot_path,))],
+                [("catalog_curriculum", curriculum_builder)],
                 status_path=status_path,
             )
 

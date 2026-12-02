@@ -47,56 +47,31 @@ from tools.room_maps import build_room_maps
 from tools.upstream_schemas import export_upstream_schemas
 
 
-def _copy_output(source: Path, destination: Path) -> None:
-    if source.is_dir():
-        shutil.copytree(source, destination)
-    elif source.exists():
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
-
-
-def _restore_outputs(output_paths: tuple[Path, ...], backup_dir: Path) -> None:
-    for index, output_path in enumerate(output_paths):
-        if output_path.is_dir():
-            shutil.rmtree(output_path)
-        elif output_path.exists():
-            output_path.unlink()
-        _copy_output(backup_dir / str(index), output_path)
-
-
 async def _run_builders(
-    builders: list[tuple[str, Callable[[], Awaitable[None]], tuple[Path, ...]]],
+    builders: list[tuple[str, Callable[[], Awaitable[None]]]],
     *,
     status_path: Path,
 ) -> dict[str, dict[str, str]]:
     results: dict[str, dict[str, str]] = {}
-    for name, builder, output_paths in builders:
-        with tempfile.TemporaryDirectory(prefix=f"static-{name}-") as temporary_dir:
-            backup_dir = Path(temporary_dir)
-            for index, output_path in enumerate(output_paths):
-                _copy_output(output_path, backup_dir / str(index))
-
-            grouped = bool(os.getenv("GITHUB_ACTIONS"))
+    grouped = bool(os.getenv("GITHUB_ACTIONS"))
+    for name, builder in builders:
+        if grouped:
+            print(f"::group::{name}", flush=True)
+        started = time.monotonic()
+        logging.info("Starting %s", name)
+        try:
+            await builder()
+        except Exception as error:
+            logging.exception("%s builder failed", name)
             if grouped:
-                print(f"::group::{name}", flush=True)
-            started = time.monotonic()
-            logging.info("Starting %s", name)
-            try:
-                await builder()
-            except Exception as error:
-                _restore_outputs(output_paths, backup_dir)
-                logging.exception("%s builder failed", name)
-                if grouped:
-                    print(
-                        f"::error title={name} builder failed::{type(error).__name__}"
-                    )
-                results[name] = {"status": "failed", "error": type(error).__name__}
-            else:
-                results[name] = {"status": "ok"}
-            finally:
-                logging.info("%s finished in %.1fs", name, time.monotonic() - started)
-                if grouped:
-                    print("::endgroup::", flush=True)
+                print(f"::error title={name} builder failed::{type(error).__name__}")
+            results[name] = {"status": "failed", "error": type(error).__name__}
+        else:
+            results[name] = {"status": "ok"}
+        finally:
+            logging.info("%s finished in %.1fs", name, time.monotonic() - started)
+            if grouped:
+                print("::endgroup::", flush=True)
 
     status_path.parent.mkdir(parents=True, exist_ok=True)
     status_path.write_text(
@@ -252,11 +227,11 @@ async def _main() -> None:
             await collect_blackboard(previous_resources=previous),
         )
 
-    builders: list[tuple[str, Callable[[], Awaitable[None]], tuple[Path, ...]]] = []
+    builders: list[tuple[str, Callable[[], Awaitable[None]]]] = []
     if catalog_curriculum:
-        builders.append(("catalog_curriculum", run_catalog_curriculum, ()))
+        builders.append(("catalog_curriculum", run_catalog_curriculum))
     if jw:
-        builders.append(("jw", run_jw, ()))
+        builders.append(("jw", run_jw))
     for enabled, name, refresh in (
         (catalog, "course_catalog", refresh_course_catalog),
         (catalog, "course_substitutions", refresh_course_substitutions),
@@ -274,13 +249,13 @@ async def _main() -> None:
     ):
         if enabled:
             # Each public collector commits its own validated source or semester.
-            builders.append((name, partial(run_catalog, refresh), ()))
+            builders.append((name, partial(run_catalog, refresh)))
     for name, refresh, stage in (
         ("young", make_young_events, stage_young),
         ("blackboard", make_blackboard, stage_blackboard),
     ):
         if run_all or getattr(args, name):
-            builders.append((name, stage if args.platform else refresh, ()))
+            builders.append((name, stage if args.platform else refresh))
 
     local_curriculum = not args.platform and catalog_curriculum
     snapshot = build_dir / SNAPSHOT_FILENAME
