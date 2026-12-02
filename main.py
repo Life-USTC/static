@@ -163,6 +163,9 @@ async def _main() -> None:
         )
 
     async def connect(platform: str) -> RequestSession:
+        if platform == "catalog" and os.getenv("USTC_CATALOG_REQUIRE_LOGIN") == "1":
+            session = await authenticate(platform)
+            return CatalogSession(client=session.client, timeout_ms=session.timeout_ms)
         if platform == "jw" and authenticated:
             return await authenticate(platform)
         client = await resources.enter_async_context(

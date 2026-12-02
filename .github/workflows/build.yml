@@ -133,6 +133,7 @@ jobs:
           USTC_PASSPORT_PASSWORD: ${{ secrets.USTC_PASSPORT_PASSWORD }}
           USTC_PASSPORT_TOTP_URL: ${{ secrets.USTC_PASSPORT_TOTP_URL }}
           USTC_INSTALL_CHROMIUM: "1"
+          USTC_CATALOG_REQUIRE_LOGIN: "1"
         run: |
           uv run --no-dev python main.py --platform "$PLATFORM"
       - name: Extract platform result
