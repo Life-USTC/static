@@ -1,14 +1,22 @@
+import asyncio
 import json
 import os
+import re
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
+from patchright.async_api import BrowserContext, Locator, Page
+from patchright.async_api import Error as BrowserError
 
 from src.http import RequestSession
 from src.platforms.passport import (
+    CATALOG_SSO_URL,
+    JW_COURSE_SELECT_URL,
+    JW_SSO_URL,
     USTCSession,
     _create_request_http_client,
+    _LoginStep,
 )
 
 
@@ -77,8 +85,10 @@ class RequestSessionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(client, httpx.AsyncClient)
 
 
-class USTCSessionCleanupTest(unittest.IsolatedAsyncioTestCase):
-    def create_session(self, totp_uri: str = "") -> USTCSession:
+class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
+    def create_session(
+        self, totp_uri: str = "", *, jw_login: bool = True
+    ) -> USTCSession:
         with patch.dict(
             os.environ,
             {
@@ -87,11 +97,138 @@ class USTCSessionCleanupTest(unittest.IsolatedAsyncioTestCase):
                 "USTC_PASSPORT_TOTP_URL": totp_uri,
             },
         ):
-            return USTCSession(after_login_services=False)
+            return USTCSession(after_login_services=False, jw_login=jw_login)
 
     def test_accepts_a_short_school_totp_secret(self) -> None:
         uri = "otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=30"
         self.assertIsNotNone(self.create_session(uri).totp)
+
+    async def test_success_url_takes_precedence_over_visible_forms(self) -> None:
+        session = self.create_session()
+        session.page = page = MagicMock(spec=Page, url="https://example.test/done")
+        form = MagicMock(spec=Locator)
+        self.assertEqual(
+            await session._wait_for_login_step(
+                re.compile("/done$"), {_LoginStep.PASSWORD: form}
+            ),
+            _LoginStep.COMPLETE,
+        )
+        page.wait_for_url.assert_awaited_once()
+
+    async def test_tab_wait_cannot_preempt_a_visible_higher_priority_step(self) -> None:
+        async def pending(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        session = self.create_session()
+        session.page = page = MagicMock(spec=Page, url="https://example.test/login")
+        page.wait_for_url.side_effect = pending
+        for preferred, fallback in (
+            (_LoginStep.PASSWORD, _LoginStep.PASSWORD_TAB),
+            (_LoginStep.TOTP, _LoginStep.PASSWORD_TAB),
+            (_LoginStep.PASSWORD_TAB, _LoginStep.TOTP_TAB),
+        ):
+            with self.subTest(preferred=preferred, fallback=fallback):
+                visible = MagicMock(spec=Locator)
+                visible.wait_for.side_effect = pending
+                visible.is_visible.return_value = True
+                tab = MagicMock(spec=Locator)
+                self.assertEqual(
+                    await session._wait_for_login_step(
+                        re.compile("/done$"), {preferred: visible, fallback: tab}
+                    ),
+                    preferred,
+                )
+
+    async def test_password_then_visible_totp_uses_a_fresh_code(self) -> None:
+        session = self.create_session(
+            "otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=30"
+        )
+        session.page = page = MagicMock(spec=Page)
+        locators = {}
+        page.locator.side_effect = lambda selector: locators.setdefault(
+            selector, MagicMock(spec=Locator)
+        )
+        page.get_by_role.return_value = MagicMock(spec=Locator)
+        totp = session.totp
+        assert totp is not None
+        with (
+            patch.object(
+                session,
+                "_wait_for_login_step",
+                side_effect=[_LoginStep.PASSWORD, _LoginStep.TOTP, _LoginStep.COMPLETE],
+            ),
+            patch("src.platforms.passport.time", side_effect=[29, 30]),
+            patch("src.platforms.passport.asyncio.sleep") as sleep,
+            patch.object(totp, "at", return_value="123456") as code_at,
+        ):
+            await session._finish_login("/done")
+
+        sleep.assert_awaited_once_with(1)
+        code_at.assert_called_once_with(30)
+        locators["#nameInput:visible"].fill.assert_awaited_once_with("user")
+        locators["button#submitBtn:visible"].click.assert_awaited_once()
+        locators["input.opt_code_input:visible"].fill.assert_awaited_once_with("123456")
+        locators['button[type="submit"]:visible'].click.assert_awaited_once()
+        page.get_by_role.return_value.click.assert_not_awaited()
+
+    async def test_browser_error_does_not_report_input_values(self) -> None:
+        session = self.create_session()
+        session.page = MagicMock(spec=Page)
+        session.context = MagicMock(spec=BrowserContext)
+        with (
+            patch.object(
+                session, "_finish_login", side_effect=BrowserError("private input")
+            ),
+            self.assertRaisesRegex(
+                RuntimeError, "^Passport sign-in failed in the browser$"
+            ),
+        ):
+            await session._login()
+
+    async def test_login_deadline_includes_navigation(self) -> None:
+        async def slow_navigation(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        session = self.create_session()
+        session.timeout_ms = 10
+        session.attempts = 1
+        session.page = page = MagicMock(spec=Page)
+        page.goto.side_effect = slow_navigation
+        session.context = MagicMock(spec=BrowserContext)
+        with (
+            patch.object(session, "_finish_login") as finish,
+            self.assertRaisesRegex(TimeoutError, "Passport sign-in timed out"),
+        ):
+            await session._login()
+        finish.assert_not_called()
+
+    async def test_catalog_login_can_skip_jw(self) -> None:
+        session = self.create_session(jw_login=False)
+        session.page = page = MagicMock(spec=Page)
+        with patch.object(session, "_finish_login") as finish:
+            await session._after_login()
+
+        page.goto.assert_awaited_once_with(
+            CATALOG_SSO_URL, wait_until="domcontentloaded"
+        )
+        finish.assert_awaited_once()
+
+    async def test_jw_redirect_to_student_page_needs_no_second_navigation(self) -> None:
+        session = self.create_session()
+        session.page = page = MagicMock(spec=Page, url=JW_COURSE_SELECT_URL)
+
+        async def finish(_target):
+            page.url = f"{JW_COURSE_SELECT_URL}/101"
+
+        with patch.object(session, "_finish_login", side_effect=finish):
+            await session._login_jw()
+        self.assertEqual(
+            page.goto.await_args_list,
+            [
+                call(JW_COURSE_SELECT_URL, wait_until="domcontentloaded"),
+                call(JW_SSO_URL, wait_until="domcontentloaded"),
+            ],
+        )
 
     async def test_launch_failure_stops_playwright(self) -> None:
         playwright = _FakePlaywright(launch_error=RuntimeError("launch failed"))
