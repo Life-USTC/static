@@ -16,7 +16,6 @@ import httpx
 from dotenv import load_dotenv
 from rich.logging import RichHandler
 
-from src.curriculum import finalize_curriculum
 from src.guesses import SQLiteGuessStore
 from src.http import RequestSession
 from src.observed_contracts import (
@@ -38,7 +37,12 @@ from src.platforms.jw import refresh_jw
 from src.platforms.passport import USTCSession
 from src.platforms.young import collect_young, make_young_events
 from src.sqlite_store import GUESSES_FILENAME, SNAPSHOT_FILENAME, SQLiteModelStore
-from tools.platform_snapshots import PLATFORMS, write_result
+from tools.platform_snapshots import (
+    BLACKBOARD_CACHE,
+    PLATFORMS,
+    finalize_snapshot,
+    write_result,
+)
 from tools.room_maps import build_room_maps
 from tools.upstream_schemas import export_upstream_schemas
 
@@ -238,7 +242,7 @@ async def _main() -> None:
         write_result(build_dir, "young", await collect_young())
 
     async def stage_blackboard():
-        cached = build_dir / "blackboard-cache.json"
+        cached = build_dir / BLACKBOARD_CACHE
         previous = (
             json.loads(cached.read_text(encoding="utf-8")) if cached.exists() else {}
         )
@@ -278,28 +282,36 @@ async def _main() -> None:
         if run_all or getattr(args, name):
             builders.append((name, stage if args.platform else refresh, ()))
 
+    local_curriculum = not args.platform and catalog_curriculum
+    snapshot = build_dir / SNAPSHOT_FILENAME
     async with resources:
+        previous = None
+        if local_curriculum and snapshot.is_file():
+            scratch = resources.enter_context(
+                tempfile.TemporaryDirectory(dir=build_dir)
+            )
+            previous = Path(scratch) / SNAPSHOT_FILENAME
+            shutil.copyfile(snapshot, previous)
         results = await _run_builders(
             builders, status_path=build_dir / "build-status.json"
         )
-    if catalog_only and any(
-        result["status"] == "failed" for result in results.values()
-    ):
-        raise RuntimeError("Public course refresh incomplete; see build-status.json")
-    if results and all(result["status"] == "failed" for result in results.values()):
-        raise RuntimeError("All selected static builders failed")
-
-    if (
-        not args.platform
-        and catalog_curriculum
-        and (build_dir / SNAPSHOT_FILENAME).exists()
-    ):
-        with (
-            closing(SQLiteModelStore(build_dir / SNAPSHOT_FILENAME, reset=False)) as db,
-            closing(SQLiteGuessStore(build_dir / GUESSES_FILENAME)) as guesses,
-            db.transaction(),
+        if catalog_only and any(
+            result["status"] == "failed" for result in results.values()
         ):
-            finalize_curriculum(db, guesses)
+            raise RuntimeError(
+                "Public course refresh incomplete; see build-status.json"
+            )
+        if results and all(result["status"] == "failed" for result in results.values()):
+            raise RuntimeError("All selected static builders failed")
+        if local_curriculum:
+            with (
+                closing(SQLiteModelStore(snapshot, reset=False)) as db,
+                closing(SQLiteGuessStore(build_dir / GUESSES_FILENAME)) as guesses,
+                db.transaction(),
+            ):
+                finalize_snapshot(db, guesses, results, previous)
+
+    if local_curriculum:
         if args.verify_upstream_contract:
             diagnostics = base_dir / ".artifacts" / "upstream-contracts"
             issues = publish_contract_artifacts(

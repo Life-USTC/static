@@ -417,7 +417,7 @@ class CurriculumPublicationTest(unittest.IsolatedAsyncioTestCase):
                 semester_fetches(store, JW_SCHEDULES)[TERM], original_schedule
             )
 
-            def restore_previous(terms: set[str]) -> None:
+            def restore_previous(terms: set[str]) -> set[str]:
                 self.assertEqual(terms, {TERM})
                 context = {"semester_id": TERM}
                 store.delete_source_fetches(
@@ -430,11 +430,66 @@ class CurriculumPublicationTest(unittest.IsolatedAsyncioTestCase):
                     context=context,
                     row_context=context,
                 )
+                return terms
 
             finalize_curriculum(store, guesses, restore_previous=restore_previous)
             metadata = read_metadata(store)
             self.assertEqual(metadata["curriculum_fetch_status"], "complete")
             self.assertEqual(metadata["curriculum_retained_semester_ids"], TERM)
+
+    async def test_source_failure_restores_prior_pair_even_if_ids_match(self):
+        upstream = _Upstream()
+        with (
+            TemporaryDirectory() as directory,
+            closing(SQLiteModelStore(":memory:")) as store,
+            closing(SQLiteGuessStore(Path(directory) / "guesses.sqlite")) as guesses,
+        ):
+            await self._collect(upstream, store)
+            for source in ("catalog", "jw"):
+                with self.subTest(source=source):
+                    restore_previous = MagicMock(return_value={TERM})
+                    finalize_curriculum(
+                        store,
+                        guesses,
+                        restore_previous=restore_previous,
+                        failed_sources={source},
+                    )
+                    restore_previous.assert_called_once_with({TERM})
+                    self.assertEqual(
+                        read_metadata(store)["curriculum_retained_semester_ids"], TERM
+                    )
+            finalize_curriculum(
+                store,
+                guesses,
+                restore_previous=lambda _: set(),
+                failed_sources={"jw"},
+            )
+            self.assertEqual(
+                read_metadata(store)["curriculum_retained_semester_ids"], ""
+            )
+
+    async def test_failed_source_ignores_refresh_attempts_from_its_cache(self):
+        with (
+            TemporaryDirectory() as directory,
+            closing(SQLiteModelStore(":memory:")) as store,
+            closing(SQLiteGuessStore(Path(directory) / "guesses.sqlite")) as guesses,
+        ):
+            await self._collect(_Upstream(), store)
+            # The failed JW job left the old list of refreshed terms in the cache.
+            store.put_metadata(
+                {
+                    "catalog_lesson_failed_semester_ids": TERM,
+                    "catalog_lesson_refreshed_semester_ids": "",
+                }
+            )
+            restore_previous = MagicMock(return_value=set())
+            finalize_curriculum(
+                store,
+                guesses,
+                restore_previous=restore_previous,
+                failed_sources={"jw"},
+            )
+            restore_previous.assert_not_called()
 
     async def test_retries_failed_exams_without_reloading_complete_history(self):
         upstream = _Upstream()

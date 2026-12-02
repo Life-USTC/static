@@ -271,16 +271,76 @@ def _missing_room_type_semesters(store: SQLiteModelStore) -> dict[int, set[str]]
     return result
 
 
+def _store_room_types(
+    store: SQLiteModelStore, semester_id: str, room_types: list[RoomType]
+) -> None:
+    url = f"https://jw.ustc.edu.cn/for-std/lesson-search/semester/{semester_id}"
+    fetch_id = store.record_fetch(
+        source=ROOM_TYPE_SOURCE,
+        method="GET",
+        url=url,
+        context={"semester_id": semester_id},
+    )
+    if not room_types:
+        return
+    table = store.table("jw_room_types")
+    statement = sqlite_insert(table)
+    store.session.execute(
+        statement.on_conflict_do_update(
+            index_elements=[table.c.id, table.c.semester_id],
+            set_={
+                key: statement.excluded[key]
+                for key in ("code", "nameZh", "nameEn", "fetch_id")
+            },
+        ),
+        [
+            {
+                "id": item.id,
+                "semester_id": semester_id,
+                "code": item.code,
+                "nameZh": item.nameZh,
+                "nameEn": item.nameEn,
+                "fetch_id": fetch_id,
+            }
+            for item in room_types
+        ],
+    )
+
+
 async def ensure_room_types(
     *,
     session: RequestSession,
     store: SQLiteModelStore,
     roster_room_types: Mapping[str, list[RoomType]] | None = None,
 ) -> None:
-    """Fill missing room types from JW's lesson roster."""
+    """Update known room types from fetched rosters and resolve missing IDs."""
     if roster_room_types is None:
         store.delete_source_fetches(ROOM_TYPE_SOURCE)
         roster_room_types = {}
+    elif roster_room_types:
+        table = store.table("jw_room_types")
+        known = {
+            (term, id_): (code, name_zh, name_en)
+            for term, id_, code, name_zh, name_en in store.session.execute(
+                select(
+                    table.c.semester_id,
+                    table.c.id,
+                    table.c.code,
+                    table.c["nameZh"],
+                    table.c["nameEn"],
+                ).where(table.c.semester_id.in_(roster_room_types))
+            )
+        }
+        for semester_id, room_types in roster_room_types.items():
+            changed = [
+                item
+                for item in room_types
+                if (key := (semester_id, item.id)) in known
+                and known[key] != (item.code, item.nameZh, item.nameEn)
+            ]
+            if changed:
+                _store_room_types(store, semester_id, changed)
+
     attempted: set[str] = set()
     while missing := _missing_room_type_semesters(store):
         candidates = set().union(*missing.values()) - attempted
@@ -318,32 +378,7 @@ async def ensure_room_types(
         store.delete_source_fetches(
             ROOM_TYPE_SOURCE, context=f"semester_id={semester_id}"
         )
-        fetch_id = store.record_fetch(
-            source=ROOM_TYPE_SOURCE, method="GET", url=url, context=context
-        )
-        if room_types:
-            table = store.table("jw_room_types")
-            statement = sqlite_insert(table)
-            store.session.execute(
-                statement.on_conflict_do_update(
-                    index_elements=[table.c.id, table.c.semester_id],
-                    set_={
-                        key: statement.excluded[key]
-                        for key in ("code", "nameZh", "nameEn", "fetch_id")
-                    },
-                ),
-                [
-                    {
-                        "id": item.id,
-                        "semester_id": semester_id,
-                        "code": item.code,
-                        "nameZh": item.nameZh,
-                        "nameEn": item.nameEn,
-                        "fetch_id": fetch_id,
-                    }
-                    for item in room_types
-                ],
-            )
+        _store_room_types(store, semester_id, room_types)
     store.put_metadata({"jw_room_types_status": "complete"})
 
 

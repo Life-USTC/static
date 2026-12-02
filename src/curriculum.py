@@ -179,7 +179,8 @@ def finalize_curriculum(
     store: SQLiteModelStore,
     guesses: SQLiteGuessStore,
     *,
-    restore_previous: Callable[[set[str]], None] | None = None,
+    restore_previous: Callable[[set[str]], set[str]] | None = None,
+    failed_sources: Collection[str] = (),
 ) -> None:
     semesters = store.table(CATALOG_SEMESTERS)
     targets = {str(term) for term in store.session.scalars(select(semesters.c.id))}
@@ -200,18 +201,28 @@ def finalize_curriculum(
         def terms(key: str) -> set[str]:
             return set(filter(None, attempts.get(key, "").split(",")))
 
-        inconsistent = (
-            terms("catalog_lesson_failed_semester_ids")
-            & terms("jw_schedule_refreshed_semester_ids")
-        ) | (
-            terms("jw_schedule_failed_semester_ids")
-            & terms("catalog_lesson_refreshed_semester_ids")
+        catalog_failed, catalog_refreshed = (
+            (targets, set())
+            if "catalog" in failed_sources
+            else (
+                terms("catalog_lesson_failed_semester_ids"),
+                terms("catalog_lesson_refreshed_semester_ids"),
+            )
         )
+        jw_failed, jw_refreshed = (
+            (targets, set())
+            if "jw" in failed_sources
+            else (
+                terms("jw_schedule_failed_semester_ids"),
+                terms("jw_schedule_refreshed_semester_ids"),
+            )
+        )
+        inconsistent = (catalog_failed & jw_refreshed) | (jw_failed & catalog_refreshed)
         fallback = (conflicts.keys() | inconsistent) & targets
         if fallback:
-            restore_previous(fallback)
+            restored = restore_previous(fallback)
             conflicts = _incomplete_semesters(store, targets)
-            retained = fallback - conflicts.keys()
+            retained = restored & (fallback - conflicts.keys())
 
     catalog = semester_fetches(store, CATALOG_LESSONS)
     jw = semester_fetches(store, JW_SCHEDULES)

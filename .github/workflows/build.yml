@@ -86,21 +86,24 @@ jobs:
             cache="$RUNNER_TEMP/cache-$run_id"
             if [ "$PLATFORM" = blackboard ]; then
               if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-                --name static-blackboard-cache --dir "$cache" && \
+                --name static-collector-cache --dir "$cache" && \
                 test -s "$cache/blackboard-cache.json"; then
                 mv "$cache/blackboard-cache.json" build/
                 exit 0
               fi
               if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
                 --name static-blackboard --dir "$cache/blackboard" && \
-                test -s "$cache/blackboard/life-ustc-static.sqlite"; then
+                test -s "$cache/blackboard/life-ustc-static.sqlite" && \
                 uv run --no-dev python -m tools.platform_snapshots blackboard-cache \
-                  "$cache/blackboard/life-ustc-static.sqlite" build
+                  "$cache/blackboard/life-ustc-static.sqlite" build; then
                 exit 0
               fi
               continue
             fi
             if [ "$PLATFORM" = jw ] && \
+              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+                --name static-collector-cache --dir "$cache" && \
+              test -f "$cache/jw-cache-ready" && \
               gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
                 --name static-jw --dir "$cache/jw" && \
               test -s "$cache/jw/life-ustc-static.sqlite" && \
@@ -183,11 +186,13 @@ jobs:
           else
             exit "$result"
           fi
-      - name: Cache Blackboard validators
+      - name: Cache collector state
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: static-blackboard-cache
-          path: build/blackboard-cache.json
+          name: static-collector-cache
+          path: |
+            build/blackboard-cache.json
+            build/jw-cache-ready
           retention-days: 7
       - name: Copy static assets
         run: |
@@ -209,7 +214,7 @@ jobs:
           uv run --no-dev python tools/verify_build.py
       - name: Prepare Pages artifact
         run: |
-          rm build/blackboard-cache.json
+          rm -f build/blackboard-cache.json build/jw-cache-ready
           uv run --no-dev python -m tools.pages_snapshot prepare build "$RUNNER_TEMP/static-pages"
       - name: Upload static files as artifact
         id: deployment

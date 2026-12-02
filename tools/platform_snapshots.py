@@ -62,6 +62,7 @@ REQUIRED_TABLES = {
     "blackboard": (CONTENTS_SOURCE, PAGES_SOURCE, RESOURCES_SOURCE),
 }
 BLACKBOARD_CACHE = "blackboard-cache.json"
+JW_CACHE_READY = "jw-cache-ready"
 
 
 def _result_path(directory: Path, platform: str) -> Path:
@@ -123,7 +124,7 @@ def extract(build: Path, output: Path, platform: str) -> None:
         staged = _result_path(build, platform)
         if staged.is_file():
             shutil.copyfile(staged, output / staged.name)
-    else:
+    elif platform == "catalog" or _read_status(build)["jw"]["status"] == "ok":
         source = build / SNAPSHOT_FILENAME
         if source.is_file():
             target = output / SNAPSHOT_FILENAME
@@ -163,14 +164,14 @@ def _copy_rows(
             return
         records = records.where(table.c.fetch_id.in_(updated))
     statement = insert(target)
-    if table.name == "jw_catalog_course_infos":
+    if table.name in {"jw_catalog_course_infos", "jw_room_types"}:
         course = sqlite_insert(target)
         statement = course.on_conflict_do_update(
             index_elements=list(target.primary_key.columns),
             set_={
                 col.name: course.excluded[col.name]
                 for col in target.c
-                if col.name != "id"
+                if not col.primary_key
             },
         )
     for batch in source.execute(records).mappings().partitions(1_000):
@@ -430,6 +431,37 @@ def _restore_curriculum(
         )
 
 
+def finalize_snapshot(
+    store: SQLiteModelStore,
+    guesses: SQLiteGuessStore,
+    builders: dict[str, dict[str, str]],
+    previous: Path | None,
+) -> None:
+    known = set(
+        read_metadata(store, "curriculum_successful_semester_ids")
+        .get("curriculum_successful_semester_ids", "")
+        .split(",")
+    )
+
+    def restore(terms: set[str]) -> set[str]:
+        needed = terms & known
+        if needed:
+            if previous is None:
+                formatted = ", ".join(sorted(needed))
+                raise PreviousCurriculumRequiredError(
+                    f"Need previous data for semester(s) {formatted}"
+                )
+            _restore_curriculum(store, previous, needed)
+        return needed
+
+    failed = {
+        platform
+        for platform, builder in (("catalog", "catalog_curriculum"), ("jw", "jw"))
+        if builders.get(builder, {}).get("status") == "failed"
+    }
+    finalize_curriculum(store, guesses, restore_previous=restore, failed_sources=failed)
+
+
 def _assemble(sections: dict[str, Path], build: Path, previous: Path | None) -> None:
     builders = {}
     for part in sections.values():
@@ -450,29 +482,21 @@ def _assemble(sections: dict[str, Path], build: Path, previous: Path | None) -> 
         closing(SQLiteGuessStore(build / GUESSES_FILENAME)) as guesses,
         store.transaction(),
     ):
-        known = set(
-            read_metadata(store, "curriculum_successful_semester_ids")
-            .get("curriculum_successful_semester_ids", "")
-            .split(",")
-        )
-
-        def restore(terms: set[str]) -> None:
-            needed = terms & known
-            if needed:
-                if previous is None:
-                    formatted = ", ".join(sorted(needed))
-                    raise PreviousCurriculumRequiredError(
-                        f"Need previous data for semester(s) {formatted}"
-                    )
-                _restore_curriculum(store, previous, needed)
-
         for platform in RESULTS:
             _apply_result(store, sections[platform], platform, builders)
         for platform, tables in REQUIRED_TABLES.items():
             if any(not store.has_table(table) for table in tables):
                 raise ValueError(f"Missing collected or cached {platform} data")
-        finalize_curriculum(store, guesses, restore_previous=restore)
+        finalize_snapshot(store, guesses, builders, previous)
         _write_blackboard_cache(store, build)
+        if builders["jw"]["status"] == "ok" and not any(
+            read_metadata(
+                store,
+                "curriculum_unavailable_semester_ids",
+                "curriculum_retained_semester_ids",
+            ).values()
+        ):
+            (build / JW_CACHE_READY).touch()
     export_upstream_schemas(build / "schemas" / "upstream")
     status = {"builders": builders, "health": build_health(builders)}
     (build / "build-status.json").write_text(
