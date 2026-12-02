@@ -4,6 +4,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from math import isfinite
 from typing import Any
 
 import httpx
@@ -31,9 +32,11 @@ def retry_after_seconds(value: str | None) -> float:
     if not value:
         return 0.0
     try:
-        return min(max(float(value), 0.0), 30.0)
+        delay = float(value)
     except ValueError:
         pass
+    else:
+        return min(max(delay, 0.0), 30.0) if isfinite(delay) else 0.0
     try:
         date = parsedate_to_datetime(value)
     except (TypeError, ValueError):
