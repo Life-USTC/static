@@ -6,11 +6,11 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "beautifulsoup4>=4.15.0",
-    "httpx>=0.28.1",
+    "httpx>=0.29.0",
     "patchright>=1.64.4",
     "pillow>=13.0.0",
     "pydantic>=2.14.4",
-    "pyotp>=2.10.0",
+    "pyotp>=2.12.2",
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.4",
     "rich>=15.0.0",
@@ -19,9 +19,9 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "coverage>=7.17.4",
+    "coverage>=7.18.0",
     "ruff>=0.17.6",
-    "ty>=0.0.107",
+    "ty>=1.0.0",
 ]
 
 [tool.ruff]
