@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -547,44 +547,26 @@ class BlackboardBuilderTest(unittest.IsolatedAsyncioTestCase):
         ):
             authorized.cookies.set("CASTGC", "passport", domain="id.ustc.edu.cn")
 
-            async def open_browser(url, **_):
-                requests.append("browser")
-                self.assertEqual(url, BASE_URL + gate_path)
-                self.assertNotIn("gate_nonce", authorized.cookies)
-                self.assertNotIn("network", authorized.cookies)
-
-            login_link = Mock(click=AsyncMock())
-            browser = Mock(
-                goto=AsyncMock(side_effect=open_browser),
-                get_by_role=Mock(return_value=login_link),
-                wait_for_url=AsyncMock(),
-                context=Mock(
-                    cookies=AsyncMock(
-                        return_value=[
-                            {
-                                "name": "network",
-                                "value": "browser",
-                                "domain": "www.bb.ustc.edu.cn",
-                                "path": "/",
-                            }
-                        ]
-                    )
-                ),
-            )
-            school = RequestSession(client=authorized, page=browser)
+            school = RequestSession(client=authorized, page=None)
             with (
                 tempfile.TemporaryDirectory() as directory,
                 patch("src.platforms.passport.load_dotenv"),
                 patch.dict(
                     os.environ,
                     {
-                        "USTC_PASSPORT_USERNAME": "fixture",
-                        "USTC_PASSPORT_PASSWORD": "fixture",
+                        "USTC_PORTAL_TOKEN": "fixture",
+                        "USTC_IDENTITY": "graduate",
                     },
                 ),
                 patch.object(USTCSession, "__aenter__", return_value=school),
                 patch.object(USTCSession, "__aexit__", return_value=None),
             ):
+                if not recheck_succeeds:
+                    with self.assertRaisesRegex(RuntimeError, "gateway rejected"):
+                        await collect_blackboard(
+                            self.config, client=anonymous, download_dir=Path(directory)
+                        )
+                    return
                 result = await collect_blackboard(
                     self.config, client=anonymous, download_dir=Path(directory)
                 )
@@ -596,19 +578,13 @@ class BlackboardBuilderTest(unittest.IsolatedAsyncioTestCase):
             ["anonymous", "gate", "gate", "login", "passport", "callback", "recheck"]
             + ([] if recheck_succeeds else ["gate", "browser"]),
         )
-        if recheck_succeeds:
-            browser.goto.assert_not_awaited()
-            browser.context.cookies.assert_not_awaited()
-        else:
-            login_link.click.assert_awaited_once()
-            browser.context.cookies.assert_awaited_once()
 
     async def test_http_gateway_rechecks_anonymous_entry_before_guest_access(
         self,
     ) -> None:
         await self._verify_gateway(recheck_succeeds=True)
 
-    async def test_gateway_html_200_does_not_replace_browser_fallback(self) -> None:
+    async def test_gateway_html_200_is_not_authentication(self) -> None:
         await self._verify_gateway(recheck_succeeds=False)
 
     async def test_staged_results_write_pages_resources_and_counters(self) -> None:

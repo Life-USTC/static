@@ -26,7 +26,20 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 ## 数据从哪来
 
 采集任务通过锁定版本的 Go 助手使用 Client Core 的 Passport、Catalog、JW、Young 和 Blackboard
-协议。Python 管理浏览器、Cookie、采集批次和快照。学校凭据继续通过原有环境变量提供。
+协议。Python 管理 HTTP、Cookie、采集批次和快照。认证配置为：
+
+- `USTC_PORTAL_TOKEN`：已有的 `d.token`，通过本地管道传给 Go helper。
+- `USTC_IDENTITY`：明确选择 `graduate` 或 `undergraduate`，不根据 token 默认身份推断。
+
+流程全程使用 HTTP，不依赖 Chromium / Patchright。先建立门户和 CAS 会话，再通过身份切换接口
+及一次性凭据切换到对应学号；核对身份 ID、学号和
+`SOURCEID_TGC` 后才为 Catalog / JW 获取业务会话。没有匹配身份、切换失败或 token 失效时
+会停止认证，不会回退到密码或 TOTP。token 失效需要更新配置；此实现不负责签发或续期 token。
+`USTC_TIMEOUT_MS` 控制认证时限（默认 60000，最大 180000 毫秒）。
+
+构建工作流读取同名 token Secret 和身份 Variable。切换生产配置前，需完成真实身份切换和
+业务端读取验收；离线夹具不证明当前上游协议可用。测试和开发期间不要输出 token、Cookie、
+身份列表或带认证参数的 URL。
 
 ```sh
 go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"

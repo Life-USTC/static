@@ -55,8 +55,8 @@ class BuilderIsolationTest(unittest.IsolatedAsyncioTestCase):
             patch.dict(
                 os.environ,
                 {
-                    "USTC_PASSPORT_USERNAME": "dummy-user",
-                    "USTC_PASSPORT_PASSWORD": "dummy-password",
+                    "USTC_PORTAL_TOKEN": "dummy-user",
+                    "USTC_IDENTITY": "graduate",
                 },
                 clear=True,
             ),

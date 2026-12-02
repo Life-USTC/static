@@ -153,9 +153,7 @@ async def _main() -> None:
     semesters = None
     contracts = ObservedContractCollector()
 
-    authenticated = bool(
-        os.getenv("USTC_PASSPORT_USERNAME") and os.getenv("USTC_PASSPORT_PASSWORD")
-    )
+    authenticated = bool(os.getenv("USTC_PORTAL_TOKEN"))
 
     async def authenticate(platform: str) -> RequestSession:
         return await resources.enter_async_context(

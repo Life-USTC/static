@@ -22,7 +22,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from src.batch import fetch_in_batches
 from src.http import RequestSession
 from src.platforms.passport import (
-    _SERVICE_HTTP_TIMEOUT_SECONDS,
     USTCSession,
     _service_redirects,
 )
@@ -88,50 +87,24 @@ def _referenced_tree_names(payload: object, references: set[str]) -> dict[str, s
 
 
 async def _fetch_young_referenced_names(
-    session: RequestSession, references: set[str], *, prepare_browser: bool = False
+    session: RequestSession, references: set[str]
 ) -> YoungReferencedNames:
-    if session.page is None:
-        raise RuntimeError("Young organization names require the existing browser")
-    page = session.page
     controls = await decide("young.browser")
-    if prepare_browser:
-        await _young_browser_token(
-            session, await resource_url("young.signup"), controls["token_storage_key"]
-        )
-    tree_path = controls["tree_path"]
-    tree_url = await resource_url("young.tree")
-    await page.wait_for_function(
-        """apiURL => {
-            const vm = document.getElementById('app')?.__vue__;
-            return !!(vm && vm.$http && vm.$http === vm.axios &&
-                vm.$http.defaults.baseURL === apiURL);
-        }""",
-        arg=controls["api_url"],
-        timeout=session.timeout_ms,
+    spec = await describe(
+        "young.tree_request",
+        {"token": session.client.headers.get(controls["auth_header"], "")},
     )
-
-    def is_tree_response(response: Any) -> bool:
-        return response.url.partition("?")[0] == tree_url
-
-    async with page.expect_response(
-        is_tree_response, timeout=session.timeout_ms
-    ) as pending:
-        valid = await page.evaluate(
-            """async endpoint => {
-                const vm = document.getElementById('app').__vue__;
-                const data = await vm.$http.get(endpoint);
-                return data?.success === true && Array.isArray(data.result);
-            }""",
-            arg=tree_path,
-            isolated_context=False,
-        )
-    response = await pending.value
-    if not valid or response.status != 200:
-        raise ValueError("Young organization tree did not return HTTP success")
-    raw = await response.body()
-    if len(raw) > controls["tree_max_bytes"]:
-        raise ValueError("Young organization tree exceeds the parse limit")
-    # Only this allowlisted projection leaves memory, never the raw tree or parents.
+    tree_url = spec["url"]
+    async with session.client.stream(
+        "GET", tree_url, follow_redirects=False
+    ) as response:
+        if response.status_code != 200:
+            raise ValueError("Young organization tree did not return HTTP success")
+        raw = bytearray()
+        async for chunk in response.aiter_bytes():
+            raw.extend(chunk)
+            if len(raw) > controls["tree_max_bytes"]:
+                raise ValueError("Young organization tree exceeds the parse limit")
     return YoungReferencedNames(
         names=await decide(
             "young.tree_names",
@@ -317,48 +290,12 @@ def _young_api_url(endpoint: str, params: dict[str, int | str]) -> str:
     return source_url("young.events", {"list": endpoint, **params})
 
 
-def _access_token_from_storage(raw: str | None) -> str:
-    if not raw:
-        raise RuntimeError("Missing Young token in browser local storage")
-
-    parsed = json.loads(raw)
-    token = parsed.get("value") if isinstance(parsed, dict) else parsed
-    if not isinstance(token, str) or not token:
-        raise RuntimeError("Young token storage did not contain a token string")
-    return token
-
-
-async def _young_browser_token(
-    session: RequestSession, signup: str, storage_key: str
-) -> str:
-    if session.page is None:
-        raise RuntimeError("Young scraping requires a browser-backed session")
-
-    await session.page.goto(
-        signup,
-        wait_until="domcontentloaded",
-        timeout=session.timeout_ms,
-    )
-    handle = await session.page.wait_for_function(
-        "key => localStorage.getItem(key)",
-        arg=storage_key,
-        timeout=session.timeout_ms,
-    )
-    try:
-        raw_token = await handle.json_value()
-    finally:
-        await handle.dispose()
-    return _access_token_from_storage(raw_token)
-
-
 async def _young_http_token(session: RequestSession, host: str) -> str | None:
     client = session.client
     previous_cookies = httpx.Cookies(client.cookies)
     token = None
     try:
-        async with asyncio.timeout(
-            min(session.timeout_ms / 1000, _SERVICE_HTTP_TIMEOUT_SECONDS)
-        ):
+        async with asyncio.timeout(session.timeout_ms / 1000):
             responses = await _service_redirects(
                 client, await resource_url("young.sso"), host
             )
@@ -389,24 +326,15 @@ async def _prepare_young_session(session: RequestSession) -> bool:
     signup = await resource_url("young.signup")
     started = monotonic()
     token = await _young_http_token(session, httpx.URL(signup).host)
-    authenticated_over_http = token is not None
     if token is None:
-        logger.info(
-            "Young HTTP sign-in fell back to the browser after %.1fs",
-            monotonic() - started,
-        )
-        token = await _young_browser_token(
-            session, signup, controls["token_storage_key"]
-        )
-        await session.sync_cookies_from_page()
-    else:
-        logger.info("Young sign-in completed over HTTP in %.1fs", monotonic() - started)
+        raise RuntimeError("Young rejected the portal identity")
+    logger.info("Young sign-in completed over HTTP in %.1fs", monotonic() - started)
 
     # HTTPX keeps custom headers on redirects. Keep the Young token on Young.
     session.client.follow_redirects = False
     session.client.headers[controls["auth_header"]] = token
     session.client.headers["referer"] = signup
-    return authenticated_over_http
+    return True
 
 
 async def _fetch_young_event_list(
@@ -449,7 +377,7 @@ async def _fetch_young_event_list(
 
 async def collect_young() -> YoungResult:
     async with USTCSession(after_login_services=False) as session:
-        authenticated_over_http = await _prepare_young_session(session)
+        await _prepare_young_session(session)
 
         async def fetch(endpoint: str) -> dict[str, Any]:
             return await _fetch_young_event_list(
@@ -469,9 +397,7 @@ async def collect_young() -> YoungResult:
         if references:
             try:
                 async with asyncio.timeout(min(session.timeout_ms, 60_000) / 1_000):
-                    names = await _fetch_young_referenced_names(
-                        session, references, prepare_browser=authenticated_over_http
-                    )
+                    names = await _fetch_young_referenced_names(session, references)
             except Exception:
                 names_fetch_failed = True
                 logger.warning("Young referenced organization names: fetch_failed")

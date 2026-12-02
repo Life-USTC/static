@@ -23,7 +23,6 @@ from src.platforms.young import (
     YOUNG_NAMES_SOURCE,
     YoungReferencedNames,
     YoungResult,
-    _access_token_from_storage,
     _fetch_young_event_list,
     _fetch_young_referenced_names,
     _prepare_young_session,
@@ -61,7 +60,8 @@ class FakeYoungSession:
     ) -> None:
         self.pages = pages
         self.fail_endpoint = fail_endpoint
-        self.page = page
+        self.page = None
+        self.client = page.client if page is not None else None
         self.timeout_ms = 1_000
         self.calls: list[tuple[str, int, int]] = []
 
@@ -69,6 +69,8 @@ class FakeYoungSession:
         return self
 
     async def __aexit__(self, *_args):
+        if self.client is not None:
+            await self.client.aclose()
         return False
 
     async def get_json(self, url: str):
@@ -128,12 +130,6 @@ class YoungEventStoreTest(unittest.TestCase):
         )
         self.assertEqual(metadata[f"{YOUNG_ENDED_SOURCE}_record_count"], "2")
         self.assertEqual(metadata[f"{YOUNG_ENDED_SOURCE}_total"], "2")
-
-    def test_access_token_from_storage_reads_vue_storage_value(self) -> None:
-        self.assertEqual(
-            _access_token_from_storage('{"value": "token-value", "expire": 123}'),
-            "token-value",
-        )
 
 
 class YoungEventFetchTest(unittest.IsolatedAsyncioTestCase):
@@ -427,45 +423,21 @@ class FakeTreeResponse:
         return self.raw
 
 
-class FakeTreePage:
-    def __init__(self, payload=None, *, fail=False):
-        self.raw = json.dumps(
-            payload if payload is not None else _organization_payload(),
-            ensure_ascii=False,
-            indent=2,
-        ).encode()
+class FakeTreeHTTP:
+    def __init__(self, fail=False):
         self.fail = fail
+        self.raw = json.dumps(_organization_payload(), indent=2).encode()
         self.calls = []
-        self.response_observers = 0
+        self.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.handle),
+            headers={"x-access-token": "0123456789abcdef0123456789abcdef"},
+        )
 
-    async def wait_for_function(self, expression, **kwargs):
-        self.readiness = (expression, kwargs)
-
-    def expect_response(self, predicate, **_kwargs):
-        response = FakeTreeResponse(self.raw)
-        if not predicate(response):
-            raise AssertionError("Expected the fixed organization endpoint")
-        self.response_observers += 1
-
-        class Pending:
-            @property
-            async def value(self):
-                return response
-
-        class ResponseContext:
-            async def __aenter__(self):
-                return Pending()
-
-            async def __aexit__(self, *_args):
-                return False
-
-        return ResponseContext()
-
-    async def evaluate(self, expression, **kwargs):
-        self.calls.append((expression, kwargs))
+    def handle(self, request):
+        self.calls.append(request)
         if self.fail:
-            raise RuntimeError("simulated directory failure")
-        return True
+            raise httpx.ConnectError("directory unavailable")
+        return httpx.Response(200, content=self.raw)
 
 
 class YoungLoginTest(unittest.IsolatedAsyncioTestCase):
@@ -505,7 +477,13 @@ class YoungLoginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.headers["referer"], self.service)
         self.assertNotIn("x-access-token", request.headers)
         self.assertEqual(request.headers["cookie"], "candidate=http")
-        return httpx.Response(200, json={"success": True, "result": {"token": "http"}})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {"token": "0123456789abcdef0123456789abcdef"},
+            },
+        )
 
     async def collect_with_session(self, session: RequestSession) -> YoungResult:
         @asynccontextmanager
@@ -515,39 +493,34 @@ class YoungLoginTest(unittest.IsolatedAsyncioTestCase):
         with patch("src.platforms.young.USTCSession", passport):
             return await collect_young()
 
-    async def test_http_login_reads_events_before_optional_browser_tree(self) -> None:
+    async def test_http_login_reads_events_and_tree(self):
         requests = []
-        page = FakeTreePage()
-        token_handle = Mock(
-            json_value=AsyncMock(return_value='{"value":"browser"}'),
-            dispose=AsyncMock(),
-        )
 
-        async def open_browser(url, **_):
-            requests.append("browser")
-            self.assertEqual(url, self.service + "myproject/SignUp")
-
-        browser = Mock(
-            goto=AsyncMock(side_effect=open_browser),
-            wait_for_function=AsyncMock(return_value=token_handle),
-            expect_response=page.expect_response,
-            evaluate=page.evaluate,
-        )
-
-        def response(request: httpx.Request) -> httpx.Response:
+        def response(request):
             if request.url.path == self.exchange:
                 requests.append("exchange")
                 return self.token_response(request)
-            if request.url.path.startswith(self.events):
-                self.assertEqual(request.url.host, "young.ustc.edu.cn")
-                self.assertEqual(request.headers["x-access-token"], "http")
-                requests.append("events")
-                records: list[dict[str, object]] = (
-                    [{"id": "event", "organizer": ["one"], "sponsor": ""}]
-                    if request.url.path.endswith("/enrolmentList")
-                    else []
+            if request.url.path.endswith("/queryTreeList"):
+                requests.append("tree")
+                self.assertEqual(
+                    request.headers["x-access-token"],
+                    "0123456789abcdef0123456789abcdef",
                 )
-                return httpx.Response(200, json=_payload(records))
+                return httpx.Response(200, json=_organization_payload())
+            if request.url.path.startswith(self.events):
+                requests.append("events")
+                self.assertEqual(
+                    request.headers["x-access-token"],
+                    "0123456789abcdef0123456789abcdef",
+                )
+                return httpx.Response(
+                    200,
+                    json=_payload(
+                        [{"id": "event", "organizer": ["one"], "sponsor": ""}]
+                        if request.url.path.endswith("/enrolmentList")
+                        else []
+                    ),
+                )
             return self.cas_response(request)
 
         async with httpx.AsyncClient(
@@ -555,63 +528,27 @@ class YoungLoginTest(unittest.IsolatedAsyncioTestCase):
         ) as client:
             client.cookies.set("CASTGC", "authenticated", domain="id.ustc.edu.cn")
             result = await self.collect_with_session(
-                RequestSession(client=client, page=browser)
+                RequestSession(client=client, page=None)
             )
-
-        self.assertEqual(requests, ["exchange", "events", "events", "browser"])
+        self.assertEqual(requests, ["exchange", "events", "events", "tree"])
         self.assertFalse(result.names_fetch_failed)
-        self.assertIsNotNone(result.names)
-        if result.names is not None:
-            self.assertEqual(result.names.names, {"one": "Same name"})
-        self.assertEqual(page.response_observers, 1)
-        self.assertIn("vm.$http.get(endpoint)", page.calls[0][0])
+        assert result.names is not None
+        self.assertEqual(result.names.names, {"one": "Same name"})
 
-    async def test_exchange_redirect_rolls_back_before_browser_fallback(self) -> None:
-        exchange_count = 0
-
-        def response(request: httpx.Request) -> httpx.Response:
-            nonlocal exchange_count
+    async def test_exchange_redirect_fails_without_fallback(self):
+        def response(request):
             if request.url.path == self.exchange:
-                exchange_count += 1
                 return httpx.Response(
                     302, headers={"location": "https://outside.invalid/"}
                 )
             return self.cas_response(request)
 
-        fallback_token = Mock(
-            json_value=AsyncMock(return_value='{"value":"browser"}'),
-            dispose=AsyncMock(),
-        )
-        browser = Mock(
-            goto=AsyncMock(),
-            wait_for_function=AsyncMock(return_value=fallback_token),
-            context=Mock(
-                cookies=AsyncMock(
-                    return_value=[
-                        {
-                            "name": "trusted",
-                            "value": "browser",
-                            "domain": "young.ustc.edu.cn",
-                            "path": "/",
-                        }
-                    ]
-                )
-            ),
-        )
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(response), follow_redirects=True
-        ) as client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
             client.cookies.set("CASTGC", "authenticated", domain="id.ustc.edu.cn")
-            session = RequestSession(client=client, page=browser)
-            self.assertFalse(await _prepare_young_session(session))
-            self.assertEqual(client.headers["x-access-token"], "browser")
-            self.assertFalse(client.follow_redirects)
+            with self.assertRaisesRegex(RuntimeError, "Young rejected"):
+                await _prepare_young_session(RequestSession(client=client, page=None))
             self.assertNotIn("candidate", client.cookies)
-            self.assertEqual(client.cookies.get("CASTGC"), "authenticated")
-            self.assertEqual(client.cookies.get("trusted"), "browser")
-
-        self.assertEqual(exchange_count, 1)
-        browser.goto.assert_awaited_once()
+            self.assertNotIn("x-access-token", client.headers)
 
     async def test_event_redirect_cannot_forward_the_young_token(self) -> None:
         def response(request: httpx.Request) -> httpx.Response:
@@ -619,7 +556,10 @@ class YoungLoginTest(unittest.IsolatedAsyncioTestCase):
                 return self.token_response(request)
             if request.url.path.startswith(self.events):
                 self.assertEqual(request.url.host, "young.ustc.edu.cn")
-                self.assertEqual(request.headers["x-access-token"], "http")
+                self.assertEqual(
+                    request.headers["x-access-token"],
+                    "0123456789abcdef0123456789abcdef",
+                )
                 return httpx.Response(
                     302, headers={"location": "https://outside.invalid/"}
                 )
@@ -705,8 +645,10 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                 _referenced_tree_names(bad, {"one"})
 
     async def test_one_real_helper_contract_hashes_original_http_bytes(self):
-        page = FakeTreePage()
-        session = Mock(spec=RequestSession, page=page, timeout_ms=1_000)
+        page = FakeTreeHTTP()
+        session = Mock(
+            spec=RequestSession, client=page.client, page=None, timeout_ms=1_000
+        )
         observation = await _fetch_young_referenced_names(session, {"one", "two"})
         self.assertEqual(observation.names, {"one": "Same name", "two": "Same name"})
         self.assertEqual(
@@ -716,13 +658,8 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
             observation.response_sha256,
             hashlib.sha256(json.dumps(json.loads(page.raw)).encode()).hexdigest(),
         )
-        self.assertEqual(page.response_observers, 1)
         self.assertEqual(len(page.calls), 1)
-        self.assertEqual(
-            page.calls[0][1],
-            {"arg": "/sysdepart/sysDepart/queryTreeList", "isolated_context": False},
-        )
-        self.assertIn("vm.$http.get(endpoint)", page.calls[0][0])
+        await page.client.aclose()
         self.assertIsNotNone(datetime.fromisoformat(observation.observed_at).tzinfo)
 
     def test_positive_names_preserve_referenced_unmatched_provenance(self):
@@ -770,7 +707,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                     _seed_names(store, {"one": "old one", "gone": "old gone"})
                     previous = _names_rows(store)
                     store.close()
-                page = FakeTreePage()
+                page = FakeTreeHTTP()
                 session = FakeYoungSession(
                     {
                         YOUNG_ACTIVE_ENDPOINT: [
@@ -913,7 +850,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
             opaque = "opaque,'\\,Ａ"
-            page = FakeTreePage()
+            page = FakeTreeHTTP()
             session = FakeYoungSession(
                 {
                     YOUNG_ACTIVE_ENDPOINT: [
@@ -1017,7 +954,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                         ],
                         YOUNG_ENDED_ENDPOINT: [_payload([])],
                     },
-                    page=FakeTreePage(fail=True),
+                    page=FakeTreeHTTP(fail=True),
                 )
                 with (
                     patch("src.platforms.young.BUILD_DIR", build),
@@ -1081,7 +1018,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                     ],
                     YOUNG_ENDED_ENDPOINT: [_payload([])],
                 },
-                page=FakeTreePage(),
+                page=FakeTreeHTTP(),
             )
             with (
                 patch("src.platforms.young.BUILD_DIR", build),
@@ -1106,7 +1043,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                     ],
                     YOUNG_ENDED_ENDPOINT: [_payload([])],
                 },
-                page=FakeTreePage(),
+                page=FakeTreeHTTP(),
             )
             with (
                 patch("src.platforms.young.BUILD_DIR", build),
@@ -1194,8 +1131,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
             session.timeout_ms = 10
             cancelled = False
 
-            async def never_settle(_session, references, *, prepare_browser):
-                self.assertFalse(prepare_browser)
+            async def never_settle(_session, references):
                 nonlocal cancelled
                 self.assertIs(_session, session)
                 self.assertEqual(references, {"one"})
@@ -1245,7 +1181,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
             _seed_names(store, {"one": "cached one"})
             store.close()
             before = snapshot.read_bytes()
-            page = FakeTreePage()
+            page = FakeTreeHTTP()
             session = FakeYoungSession(
                 {
                     YOUNG_ACTIVE_ENDPOINT: [_payload([])],
