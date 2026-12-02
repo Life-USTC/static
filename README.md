@@ -25,6 +25,13 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 
 ## 数据从哪来
 
+需要学校会话的采集任务使用 Client Core 的 Go Passport 流程。本地先安装锁定版本的助手，
+再从原来的环境变量提供学校凭据。Python 保留浏览器生命周期和 Cookie 交接。
+
+```sh
+go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"
+```
+
 构建器（`main.py`）按需运行：
 
 - **catalog** — `catalog.ustc.edu.cn` 的课程目录、教学班、考试和培养方案

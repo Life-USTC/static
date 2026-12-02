@@ -9,6 +9,7 @@ on:
     paths:
       - .github/workflows/build.yml
       - .python-version
+      - .client-core-version
       - blackboard-config.yaml
       - main.py
       - pyproject.toml
@@ -49,6 +50,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: Install Client Core Passport helper
+        run: go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"
       - name: Install the latest version of uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       - name: Resolve pinned patchright version

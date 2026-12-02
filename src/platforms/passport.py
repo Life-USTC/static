@@ -1,6 +1,7 @@
-"""School-specific forms, using Patchright waits and Tenacity for transient retries."""
+"""Browser adapter for the Go USTC Passport login flow."""
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -8,15 +9,14 @@ import signal
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from enum import Enum, auto
-from time import monotonic, time
+from enum import StrEnum
+from time import monotonic
 
 import httpx
 from dotenv import load_dotenv
 from patchright.async_api import Error as BrowserError
 from patchright.async_api import Locator, async_playwright
 from patchright.async_api import TimeoutError as BrowserTimeoutError
-from pyotp import TOTP, parse_uri
 from tenacity import (
     AsyncRetrying,
     retry_if_exception_type,
@@ -35,15 +35,14 @@ JW_COURSE_SELECT_URL = "https://jw.ustc.edu.cn/for-std/course-select"
 JW_USER_URL = re.compile(
     r"^https://jw\.ustc\.edu\.cn/for-std/course-select/(?:[^/?#]+/)*\d+(?:[/?#]|$)"
 )
-_OTP_COMPLETION_SECONDS = 30
 
 
-class _LoginStep(Enum):
-    COMPLETE = auto()
-    PASSWORD = auto()
-    TOTP = auto()
-    PASSWORD_TAB = auto()
-    TOTP_TAB = auto()
+class _LoginStep(StrEnum):
+    COMPLETE = "complete"
+    PASSWORD = "password"
+    TOTP = "totp"
+    PASSWORD_TAB = "password_tab"
+    TOTP_TAB = "totp_tab"
 
 
 def school_timeout_ms() -> int:
@@ -119,11 +118,7 @@ class USTCSession:
             raise ValueError(
                 "USTC_PASSPORT_USERNAME and USTC_PASSPORT_PASSWORD must be set"
             )
-        uri = os.getenv("USTC_PASSPORT_TOTP_URL", "")
-        otp = parse_uri(uri) if uri else None
-        if otp is not None and not isinstance(otp, TOTP):
-            raise ValueError("USTC_PASSPORT_TOTP_URL must describe TOTP")
-        self.totp = otp
+        self.totp = os.getenv("USTC_PASSPORT_TOTP_URL", "")
         self.logger = logging.getLogger(__name__)
         self.resources = AsyncExitStack()
 
@@ -225,53 +220,89 @@ class USTCSession:
             _LoginStep.PASSWORD_TAB: password_tab,
             _LoginStep.TOTP_TAB: totp_tab,
         }
-        step = await self._wait_for_login_step(success, forms)
-        if step is _LoginStep.PASSWORD_TAB:
-            await password_tab.click()
-            step = await self._wait_for_login_step(
-                success, {_LoginStep.PASSWORD: password_form, _LoginStep.TOTP: code}
+        helper = os.getenv("LIFE_USTC_PASSPORT_HELPER", "ustc-passport")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                helper,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.startswith("USTC_PASSPORT_")
+                },
             )
-        if step is _LoginStep.PASSWORD:
-            self.logger.info("School authentication: credentials")
-            await username.fill(self.username)
-            await password.fill(self.password)
-            await submit.click(no_wait_after=True)
-            step = await self._wait_for_login_step(
-                success, {_LoginStep.TOTP: code, _LoginStep.TOTP_TAB: totp_tab}
-            )
-        if step is _LoginStep.TOTP_TAB:
-            await totp_tab.click()
-            step = await self._wait_for_login_step(success, {_LoginStep.TOTP: code})
-        if step is _LoginStep.TOTP:
-            self.logger.info("School authentication: totp")
-            verify_by = asyncio.get_running_loop().time() + min(
-                _OTP_COMPLETION_SECONDS, self.timeout_ms / 1000
-            )
-            expires = deadline.when()
-            if expires is not None and verify_by > expires:
-                deadline.reschedule(verify_by)
-            await self._submit_totp(code)
-            callback_started = monotonic()
-            step = await self._wait_for_login_step(
-                success, {_LoginStep.PASSWORD: password_form}
-            )
-            if step is not _LoginStep.COMPLETE:
-                raise ValueError("School login returned to the password form after OTP")
-            self.logger.info(
-                "School authentication: OTP callback reached in %.1fs",
-                monotonic() - callback_started,
-            )
+        except FileNotFoundError:
+            raise RuntimeError("install the Client Core ustc-passport helper") from None
 
-    async def _submit_totp(self, code: Locator) -> None:
-        if self.totp is None:
-            raise ValueError("School login requires USTC_PASSPORT_TOTP_URL")
+        stdin, stdout = process.stdin, process.stdout
+        assert stdin is not None and stdout is not None
+
+        async def reply(value: dict[str, str | int]) -> None:
+            stdin.write(json.dumps(value).encode() + b"\n")
+            await stdin.drain()
+
+        callback_started = None
+        try:
+            await reply({"totp": self.totp, "timeout_ms": self.timeout_ms})
+            while line := await stdout.readline():
+                request = json.loads(line)
+                operation = request["operation"]
+                if operation == "done":
+                    if error := request.get("error"):
+                        raise ValueError(error)
+                    if await process.wait():
+                        break
+                    if callback_started is not None:
+                        self.logger.info(
+                            "School authentication: OTP callback reached in %.1fs",
+                            monotonic() - callback_started,
+                        )
+                    return
+                if operation == "wait":
+                    selected = {
+                        _LoginStep(step): forms[step] for step in request["steps"]
+                    }
+                    step = await self._wait_for_login_step(success, selected)
+                    await reply({"operation": "result", "step": step})
+                    continue
+                if operation != "act":
+                    break
+                step = _LoginStep(request["step"])
+                if step is _LoginStep.PASSWORD:
+                    self.logger.info("School authentication: credentials")
+                    await username.fill(self.username)
+                    await password.fill(self.password)
+                    await submit.click(no_wait_after=True)
+                elif step is _LoginStep.TOTP:
+                    if "timeout_ms" in request:
+                        expires = deadline.when()
+                        verify_by = (
+                            asyncio.get_running_loop().time()
+                            + request["timeout_ms"] / 1000
+                        )
+                        if expires is not None and verify_by > expires:
+                            deadline.reschedule(verify_by)
+                    else:
+                        await self._submit_totp(code, request["code"])
+                        callback_started = monotonic()
+                elif step in (_LoginStep.PASSWORD_TAB, _LoginStep.TOTP_TAB):
+                    await forms[step].click()
+                else:
+                    break
+                await reply({"operation": "result"})
+            raise RuntimeError("Client Core school sign-in helper ended unexpectedly")
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+            stdin.close()
+
+    async def _submit_totp(self, code: Locator, value: str) -> None:
         started = monotonic()
-        now = time()
-        remaining = self.totp.interval - now % self.totp.interval
-        if remaining < min(2, self.totp.interval / 2):
-            await asyncio.sleep(remaining)
-            now = time()
-        await code.fill(self.totp.at(int(now)))
+        await code.fill(value)
         self.logger.info(
             "School authentication: OTP input filled in %.1fs", monotonic() - started
         )
