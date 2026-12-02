@@ -131,12 +131,26 @@ class USTCSession:
         }
         try:
             await asyncio.wait(tasks.values(), return_when=asyncio.FIRST_COMPLETED)
+            ready = next(
+                (
+                    step
+                    for step, task in tasks.items()
+                    if task.done() and task.exception() is None
+                ),
+                None,
+            )
+            if ready in (_LoginStep.PASSWORD_TAB, _LoginStep.TOTP_TAB):
+                for preferred, form in forms.items():
+                    if preferred is ready:
+                        break
+                    if await form.is_visible():
+                        ready = preferred
+                        break
             if target.search(self.page.url):
                 await tasks[_LoginStep.COMPLETE]
                 return _LoginStep.COMPLETE
-            for step, task in tasks.items():
-                if task.done() and task.exception() is None:
-                    return step
+            if ready is not None:
+                return ready
             # This path preserves the browser error if the page closed or timed out.
             next(task for task in tasks.values() if task.done()).result()
             raise AssertionError("No sign-in step became ready")
@@ -161,6 +175,7 @@ class USTCSession:
         totp_tab = (
             self.page.locator("body")
             .filter(has_not=username)
+            .filter(has_not=password)
             .get_by_role("tab", name="动态口令", exact=True)
         )
 

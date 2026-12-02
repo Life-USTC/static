@@ -115,6 +115,30 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
         )
         page.wait_for_url.assert_awaited_once()
 
+    async def test_tab_wait_cannot_preempt_a_visible_higher_priority_step(self) -> None:
+        async def pending(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        session = self.create_session()
+        session.page = page = MagicMock(spec=Page, url="https://example.test/login")
+        page.wait_for_url.side_effect = pending
+        for preferred, fallback in (
+            (_LoginStep.PASSWORD, _LoginStep.PASSWORD_TAB),
+            (_LoginStep.TOTP, _LoginStep.PASSWORD_TAB),
+            (_LoginStep.PASSWORD_TAB, _LoginStep.TOTP_TAB),
+        ):
+            with self.subTest(preferred=preferred, fallback=fallback):
+                visible = MagicMock(spec=Locator)
+                visible.wait_for.side_effect = pending
+                visible.is_visible.return_value = True
+                tab = MagicMock(spec=Locator)
+                self.assertEqual(
+                    await session._wait_for_login_step(
+                        re.compile("/done$"), {preferred: visible, fallback: tab}
+                    ),
+                    preferred,
+                )
+
     async def test_password_then_visible_totp_uses_a_fresh_code(self) -> None:
         session = self.create_session(
             "otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=30"
