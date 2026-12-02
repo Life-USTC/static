@@ -78,16 +78,20 @@ class RequestSessionTest(unittest.IsolatedAsyncioTestCase):
 
 
 class USTCSessionCleanupTest(unittest.IsolatedAsyncioTestCase):
-    def create_session(self) -> USTCSession:
+    def create_session(self, totp_uri: str = "") -> USTCSession:
         with patch.dict(
             os.environ,
             {
                 "USTC_PASSPORT_USERNAME": "user",
                 "USTC_PASSPORT_PASSWORD": "password",
-                "USTC_PASSPORT_TOTP_URL": "",
+                "USTC_PASSPORT_TOTP_URL": totp_uri,
             },
         ):
             return USTCSession(after_login_services=False)
+
+    def test_accepts_a_short_school_totp_secret(self) -> None:
+        uri = "otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=30"
+        self.assertIsNotNone(self.create_session(uri).totp)
 
     async def test_launch_failure_stops_playwright(self) -> None:
         playwright = _FakePlaywright(launch_error=RuntimeError("launch failed"))

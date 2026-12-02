@@ -10,7 +10,8 @@ dependencies = [
     "patchright>=1.64.4",
     "pillow>=13.0.0",
     "pydantic>=2.14.4",
-    "pyotp>=2.12.2",
+    # The school issuer still provisions secrets below PyOTP 2.12's minimum.
+    "pyotp>=2.11.2,<2.12",
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.4",
     "rich>=15.0.0",
