@@ -66,9 +66,7 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ms-playwright-${{ runner.os }}-patchright-${{ steps.patchright.outputs.version }}
       - name: Install dependencies
-        run: |
-          uv sync --frozen --no-dev
-          uv run --no-dev patchright install chromium
+        run: uv sync --frozen --no-dev
       - name: Restore collector cache
         if: matrix.platform != 'young'
         env:
@@ -134,6 +132,7 @@ jobs:
           USTC_PASSPORT_USERNAME: ${{ secrets.USTC_PASSPORT_USERNAME }}
           USTC_PASSPORT_PASSWORD: ${{ secrets.USTC_PASSPORT_PASSWORD }}
           USTC_PASSPORT_TOTP_URL: ${{ secrets.USTC_PASSPORT_TOTP_URL }}
+          USTC_INSTALL_CHROMIUM: "1"
         run: |
           uv run --no-dev python main.py --platform "$PLATFORM"
       - name: Extract platform result

@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import re
+import signal
+import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -16,6 +18,7 @@ from src.platforms.passport import (
     JW_SSO_URL,
     USTCSession,
     _create_request_http_client,
+    _install_chromium,
     _LoginStep,
 )
 
@@ -102,6 +105,76 @@ class USTCSessionTest(unittest.IsolatedAsyncioTestCase):
     def test_accepts_a_short_school_totp_secret(self) -> None:
         uri = "otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=30"
         self.assertIsNotNone(self.create_session(uri).totp)
+
+    async def test_chromium_install_requires_opt_in(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                session = self.create_session()
+                settings = {"USTC_INSTALL_CHROMIUM": "1"} if enabled else {}
+                with (
+                    patch.dict(os.environ, settings, clear=True),
+                    patch("src.platforms.passport._install_chromium") as install,
+                    patch(
+                        "src.platforms.passport.async_playwright",
+                        side_effect=RuntimeError("start browser"),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "start browser"),
+                ):
+                    await session.__aenter__()
+                self.assertEqual(install.await_count, int(enabled))
+
+    async def test_chromium_install_failure_stops_before_browser_start(self) -> None:
+        session = self.create_session()
+        process = MagicMock(spec=asyncio.subprocess.Process)
+        process.wait.return_value = 7
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "PLAYWRIGHT_BROWSERS_PATH": "browser-cache",
+                    "USTC_INSTALL_CHROMIUM": "1",
+                    "USTC_PASSPORT_PASSWORD": "private",
+                },
+                clear=True,
+            ),
+            patch(
+                "src.platforms.passport.asyncio.create_subprocess_exec",
+                return_value=process,
+            ) as create,
+            patch("src.platforms.passport.async_playwright") as playwright,
+            self.assertRaisesRegex(RuntimeError, "Chromium installation failed.*7"),
+        ):
+            await session.__aenter__()
+
+        invocation = create.await_args
+        assert invocation is not None
+        self.assertEqual(
+            invocation.args,
+            (sys.executable, "-m", "patchright", "install", "chromium"),
+        )
+        env = invocation.kwargs["env"]
+        self.assertEqual(env["PLAYWRIGHT_BROWSERS_PATH"], "browser-cache")
+        self.assertNotIn("USTC_PASSPORT_PASSWORD", env)
+        playwright.assert_not_called()
+
+    async def test_chromium_install_cancellation_reaps_process(self) -> None:
+        process = MagicMock(spec=asyncio.subprocess.Process, pid=1234)
+        process.wait.side_effect = [asyncio.CancelledError(), -9]
+        with (
+            patch(
+                "src.platforms.passport.asyncio.create_subprocess_exec",
+                return_value=process,
+            ),
+            patch("src.platforms.passport.os.killpg", create=True) as kill_group,
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await _install_chromium()
+
+        self.assertEqual(process.wait.await_count, 2)
+        if os.name == "posix":
+            kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
+        else:
+            process.kill.assert_called_once_with()
 
     async def test_success_url_takes_precedence_over_visible_forms(self) -> None:
         session = self.create_session()
