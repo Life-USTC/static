@@ -19,7 +19,6 @@ from src.platforms.young import (
     YOUNG_ENDED_ENDPOINT,
     YOUNG_ENDED_SOURCE,
     YOUNG_NAMES_SOURCE,
-    YOUNG_TREE_ENDPOINT,
     YoungReferencedNames,
     YoungResult,
     _access_token_from_storage,
@@ -71,7 +70,10 @@ class FakeYoungSession:
 
     async def get_json(self, url: str):
         parsed = urlsplit(url)
-        endpoint = parsed.path.removeprefix("/login/wisdom-group-learning-bg")
+        endpoint = {
+            "/mobile/item/enrolmentList": YOUNG_ACTIVE_ENDPOINT,
+            "/mobile/item/endList": YOUNG_ENDED_ENDPOINT,
+        }[parsed.path.removeprefix("/login/wisdom-group-learning-bg")]
         params = parse_qs(parsed.query)
         page_no = int(params["pageNo"][0])
         page_size = int(params["pageSize"][0])
@@ -91,7 +93,7 @@ class YoungEventStoreTest(unittest.TestCase):
             count = _store_young_event_payload(
                 store,
                 source=YOUNG_ENDED_SOURCE,
-                endpoint="/mobile/item/endList",
+                endpoint=YOUNG_ENDED_ENDPOINT,
                 payload={
                     "success": True,
                     "result": {
@@ -152,7 +154,7 @@ class YoungEventFetchTest(unittest.IsolatedAsyncioTestCase):
 
         payload = await _fetch_young_event_list(
             Mock(spec=RequestSession, get_json=get_json),
-            endpoint="/mobile/item/endList",
+            endpoint=YOUNG_ENDED_ENDPOINT,
             page_size=2,
         )
 
@@ -203,7 +205,7 @@ class YoungEventFetchTest(unittest.IsolatedAsyncioTestCase):
 
     def test_young_api_url_encodes_plain_query_params(self) -> None:
         self.assertEqual(
-            _young_api_url("/mobile/item/endList", {"pageNo": 1, "pageSize": 3000}),
+            _young_api_url(YOUNG_ENDED_ENDPOINT, {"pageNo": 1, "pageSize": 3000}),
             "https://young.ustc.edu.cn/login/wisdom-group-learning-bg"
             "/mobile/item/endList?pageNo=1&pageSize=3000",
         )
@@ -406,9 +408,7 @@ def _organization_payload():
 
 
 class FakeTreeResponse:
-    url = (
-        "https://young.ustc.edu.cn/login/wisdom-group-learning-bg" + YOUNG_TREE_ENDPOINT
-    )
+    url = "https://young.ustc.edu.cn/login/wisdom-group-learning-bg/sysdepart/sysDepart/queryTreeList"
     status = 200
 
     def __init__(self, raw):
@@ -541,10 +541,11 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(page.response_observers, 1)
         self.assertEqual(len(page.calls), 1)
-        self.assertEqual(page.calls[0][1], {"isolated_context": False})
-        self.assertIn(
-            "vm.$http.get('/sysdepart/sysDepart/queryTreeList')", page.calls[0][0]
+        self.assertEqual(
+            page.calls[0][1],
+            {"arg": "/sysdepart/sysDepart/queryTreeList", "isolated_context": False},
         )
+        self.assertIn("vm.$http.get(endpoint)", page.calls[0][0])
         self.assertIsNotNone(datetime.fromisoformat(observation.observed_at).tzinfo)
 
     def test_positive_names_preserve_referenced_unmatched_provenance(self):

@@ -25,8 +25,8 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 
 ## 数据从哪来
 
-需要学校会话的采集任务使用 Client Core 的 Go Passport 流程。本地先安装锁定版本的助手，
-再从原来的环境变量提供学校凭据。Python 保留浏览器生命周期和 Cookie 交接。
+采集任务通过锁定版本的 Go 助手使用 Client Core 的 Passport、Catalog、JW、Young 和 Blackboard
+协议。Python 管理浏览器、Cookie、采集批次和快照。学校凭据继续通过原有环境变量提供。
 
 ```sh
 go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"

@@ -24,12 +24,9 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from src.batch import fetch_in_batches, refresh_due
 from src.http import RequestSession
 from src.platforms.catalog.api import catalog_json
+from src.school_core import request_json
 from src.sqlite_store import SQLiteModelStore
 
-_SOURCE = "https://catalog.ustc.edu.cn/api/teach"
-PROGRAM_TREE_URL = f"{_SOURCE}/program/tree"
-PROGRAM_INFO_URL = f"{_SOURCE}/program/info"
-COURSE_MODULE_URL = f"{_SOURCE}/course-module/info"
 PROGRAM_TREE_TABLE = "catalog_teach_program_tree"
 PROGRAM_INFO_TABLE = "catalog_teach_program_info"
 COURSE_MODULE_TABLE = "catalog_teach_course_module_info"
@@ -61,6 +58,7 @@ class Resource(NamedTuple):
     fetch_id: int | None = None
     fresh: bool = False
     summary_json: str | None = None
+    url: str | None = None
 
 
 class _TreeRecord(BaseModel):
@@ -116,21 +114,24 @@ def _references(nodes: Iterable[_Node]) -> Iterator[int]:
         yield from _references(node.children or ())
 
 
-async def _fetch(session: RequestSession, url: str) -> object:
-    return await session.get_json(url, timeout=30_000, transient_retries=1)
+async def _fetch(
+    session: RequestSession, operation: str, args=None
+) -> tuple[str, object]:
+    return await request_json(
+        session, operation, args, include_url=True, timeout=30_000, transient_retries=1
+    )
 
 
 async def _fetch_resources(
     session: RequestSession,
-    url: str,
+    operation: str,
     ids: Iterable[int],
 ) -> dict[int, Resource]:
     async def fetch(id_: int) -> tuple[int, Resource]:
-        address = f"{url}/{id_}"
-        payload = await _fetch(session, address)
+        address, payload = await _fetch(session, operation, {"id": id_})
         if not isinstance(payload, dict):
             raise ValueError(f"{address} must return a JSON object")
-        return id_, Resource(catalog_json(payload))
+        return id_, Resource(catalog_json(payload), url=address)
 
     return dict(
         await fetch_in_batches(
@@ -262,7 +263,6 @@ def _create_tables(store: SQLiteModelStore) -> None:
 def _save_resources(
     store: SQLiteModelStore,
     table: str,
-    url: str,
     resources: dict[int, Resource],
     previous: dict[int, Resource],
     index: dict[int, PlanSummary] | None = None,
@@ -275,9 +275,8 @@ def _save_resources(
 
     for id_, resource in resources.items():
         if resource.fetch_id is None:
-            fetch_id = store.record_fetch(
-                source=table, method="GET", url=f"{url}/{id_}"
-            )
+            assert resource.url is not None
+            fetch_id = store.record_fetch(source=table, method="GET", url=resource.url)
             row = {
                 id_column.key: id_,
                 "fetch_id": fetch_id,
@@ -303,15 +302,14 @@ def _save_resources(
 async def refresh_study_plans(session: RequestSession, store: SQLiteModelStore) -> None:
     """Refresh the public program index, plan details and reachable public modules."""
     now = datetime.now(UTC)
-    tree = await _fetch(session, PROGRAM_TREE_URL)
+    tree_url, tree = await _fetch(session, "catalog.programTree")
     index = _index(tree)
     old_programs = _cached(store, PROGRAM_INFO_TABLE, "program_id", now)
     old_modules = _cached(store, COURSE_MODULE_TABLE, "module_id", now)
-    if (
-        old_programs.keys() - index.keys()
-        and _index(await _fetch(session, PROGRAM_TREE_URL)) != index
-    ):
-        raise ValueError("A smaller public program index could not be confirmed")
+    if old_programs.keys() - index.keys():
+        _, confirmed = await _fetch(session, "catalog.programTree")
+        if _index(confirmed) != index:
+            raise ValueError("A smaller public program index could not be confirmed")
 
     programs = {
         id_: previous
@@ -319,7 +317,7 @@ async def refresh_study_plans(session: RequestSession, store: SQLiteModelStore) 
         if id_ in index and previous.summary_json == index[id_][-1] and previous.fresh
     }
     missing = index.keys() - programs.keys()
-    programs.update(await _fetch_resources(session, PROGRAM_INFO_URL, missing))
+    programs.update(await _fetch_resources(session, "catalog.programInfo", missing))
     plan_roots = {
         id_: _NODES.validate_python(json.loads(resource.payload_json).get("moduleTree"))
         for id_, resource in programs.items()
@@ -330,7 +328,7 @@ async def refresh_study_plans(session: RequestSession, store: SQLiteModelStore) 
     while pending:
         fresh = {id_: old_modules[id_] for id_ in pending if id_ in fresh_modules}
         batch = fresh | await _fetch_resources(
-            session, COURSE_MODULE_URL, pending - fresh.keys()
+            session, "catalog.moduleInfo", pending - fresh.keys()
         )
         modules.update(batch)
         for id_, resource in batch.items():
@@ -353,7 +351,7 @@ async def refresh_study_plans(session: RequestSession, store: SQLiteModelStore) 
     with store.savepoint():
         _create_tables(store)
         tree_fetch = store.record_fetch(
-            source=PROGRAM_TREE_TABLE, method="GET", url=PROGRAM_TREE_URL
+            source=PROGRAM_TREE_TABLE, method="GET", url=tree_url
         )
         db.execute(
             sqlite_insert(store.table(PROGRAM_TREE_TABLE)).prefix_with("OR REPLACE"),
@@ -362,8 +360,8 @@ async def refresh_study_plans(session: RequestSession, store: SQLiteModelStore) 
         courses = store.table(PROGRAM_COURSES_TABLE)
         if changed:
             db.execute(delete(courses))
-        plan_args = PROGRAM_INFO_TABLE, PROGRAM_INFO_URL, programs, old_programs, index
-        module_args = COURSE_MODULE_TABLE, COURSE_MODULE_URL, modules, old_modules
+        plan_args = PROGRAM_INFO_TABLE, programs, old_programs, index
+        module_args = COURSE_MODULE_TABLE, modules, old_modules
         _save_resources(store, *plan_args)
         _save_resources(store, *module_args)
         if changed:

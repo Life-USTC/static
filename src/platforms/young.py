@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlsplit
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 from sqlalchemy import Column, ForeignKey, Integer, Text, bindparam, delete, select
@@ -21,23 +20,17 @@ from sqlalchemy.exc import SQLAlchemyError
 from src.batch import fetch_in_batches
 from src.http import RequestSession
 from src.platforms.passport import USTCSession
+from src.school_core import decide, decide_sync, request_json, resource_url, source_url
 from src.sqlite_store import SNAPSHOT_FILENAME, SQLiteModelStore
 from src.utils.tools import BUILD_DIR
 
-YOUNG_API_BASE = "https://young.ustc.edu.cn/login/wisdom-group-learning-bg"
-YOUNG_SIGNUP_URL = (
-    "https://young.ustc.edu.cn/login/sc-wisdom-group-learning/myproject/SignUp"
-)
-YOUNG_TOKEN_STORAGE_KEY = "pro__Access-Token-zsxc-base"
 YOUNG_PAGE_SIZE = 3000
-YOUNG_ACTIVE_ENDPOINT = "/mobile/item/enrolmentList"
-YOUNG_ENDED_ENDPOINT = "/mobile/item/endList"
+YOUNG_ACTIVE_ENDPOINT = "active"
+YOUNG_ENDED_ENDPOINT = "ended"
 YOUNG_ACTIVE_SOURCE = "young_mobile_item_enrolment_list"
 YOUNG_ENDED_SOURCE = "young_mobile_item_end_list"
 YOUNG_NAMES_SOURCE = "young_referenced_organization_names"
 YOUNG_NAMES_SCOPE = "session-visible-tree/referenced-young-records-only"
-YOUNG_TREE_ENDPOINT = "/sysdepart/sysDepart/queryTreeList"
-YOUNG_TREE_MAX_BYTES = 16 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -59,75 +52,26 @@ class YoungResult(BaseModel):
     synced_at: str
 
 
+def _young_reference_args(records: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "records": [
+            {key: record.get(key) for key in ("organizer", "sponsor")}
+            for record in records
+        ]
+    }
+
+
 def _young_referenced_ids(
     records: list[dict[str, Any]],
 ) -> tuple[set[str], bool]:
-    ids: set[str] = set()
-    complete = True
-    for record in records:
-        for field in ("organizer", "sponsor"):
-            value = record.get(field)
-            if isinstance(value, list):
-                for item in value:
-                    if isinstance(item, str) and item.strip():
-                        # Actual array members are opaque, including commas.
-                        ids.add(item)
-                    else:
-                        complete = False
-            elif isinstance(value, str):
-                if value == "":
-                    continue
-                for item in value.split(","):
-                    token = item.strip()
-                    if token:
-                        ids.add(token)
-                    else:
-                        complete = False
-            else:
-                complete = False
-    return ids, complete
+    result = decide_sync("young.references", _young_reference_args(records))
+    return set(result["ids"]), result["complete"]
 
 
 def _referenced_tree_names(payload: object, references: set[str]) -> dict[str, str]:
-    if not isinstance(payload, dict) or payload.get("success") is not True:
-        raise ValueError("Young organization tree did not succeed")
-    roots = payload.get("result")
-    if not isinstance(roots, list) or not roots:
-        raise ValueError("Young organization tree is empty or malformed")
-    stack = [(node, None, 1) for node in roots]
-    seen: set[str] = set()
-    names: dict[str, str] = {}
-    while stack:
-        node, parent, depth = stack.pop()
-        if not isinstance(node, dict) or depth > 64 or len(seen) >= 20_000:
-            raise ValueError("Young organization tree exceeds its shape bounds")
-        source_id = node.get("id")
-        title = node.get("title")
-        if (
-            not isinstance(source_id, str)
-            or not source_id.strip()
-            or source_id in seen
-            or node.get("key") != source_id
-            or node.get("value") != source_id
-            or not isinstance(title, str)
-            or not title.strip()
-            or node.get("departName") != title
-            or not isinstance(node.get("parentId"), str)
-            or (parent is not None and node["parentId"] != parent)
-        ):
-            raise ValueError("Young organization tree has inconsistent identities")
-        seen.add(source_id)
-        if source_id in references:
-            names[source_id] = title
-        children = node.get("children")
-        if children is None:
-            children = []
-        if not isinstance(children, list):
-            raise ValueError("Young organization tree has malformed children")
-        stack.extend((child, source_id, depth + 1) for child in children)
-    if any(node["parentId"] in seen for node in roots):
-        raise ValueError("Young organization tree has an internal root parent")
-    return names
+    return decide_sync(
+        "young.tree_names", {"payload": payload, "references": sorted(references)}
+    )
 
 
 async def _fetch_young_referenced_names(
@@ -136,44 +80,46 @@ async def _fetch_young_referenced_names(
     if session.page is None:
         raise RuntimeError("Young organization names require the existing browser")
     page = session.page
+    controls = await decide("young.browser")
+    tree_path = controls["tree_path"]
+    tree_url = await resource_url("young.tree")
     await page.wait_for_function(
-        """() => {
+        """apiURL => {
             const vm = document.getElementById('app')?.__vue__;
             return !!(vm && vm.$http && vm.$http === vm.axios &&
-                vm.$http.defaults.baseURL ===
-                'https://young.ustc.edu.cn/login/wisdom-group-learning-bg/');
+                vm.$http.defaults.baseURL === apiURL);
         }""",
+        arg=controls["api_url"],
         timeout=session.timeout_ms,
     )
 
     def is_tree_response(response: Any) -> bool:
-        url = urlsplit(response.url)
-        return (
-            url.scheme == "https"
-            and url.netloc == "young.ustc.edu.cn"
-            and url.path == "/login/wisdom-group-learning-bg" + YOUNG_TREE_ENDPOINT
-        )
+        return response.url.partition("?")[0] == tree_url
 
     async with page.expect_response(
         is_tree_response, timeout=session.timeout_ms
     ) as pending:
         valid = await page.evaluate(
-            """async () => {
+            """async endpoint => {
                 const vm = document.getElementById('app').__vue__;
-                const data = await vm.$http.get('/sysdepart/sysDepart/queryTreeList');
+                const data = await vm.$http.get(endpoint);
                 return data?.success === true && Array.isArray(data.result);
             }""",
+            arg=tree_path,
             isolated_context=False,
         )
     response = await pending.value
     if not valid or response.status != 200:
         raise ValueError("Young organization tree did not return HTTP success")
     raw = await response.body()
-    if len(raw) > YOUNG_TREE_MAX_BYTES:
+    if len(raw) > controls["tree_max_bytes"]:
         raise ValueError("Young organization tree exceeds the parse limit")
     # Only this allowlisted projection leaves memory, never the raw tree or parents.
     return YoungReferencedNames(
-        names=_referenced_tree_names(json.loads(raw), references),
+        names=await decide(
+            "young.tree_names",
+            {"payload": json.loads(raw), "references": sorted(references)},
+        ),
         response_sha256=hashlib.sha256(raw).hexdigest(),
         observed_at=datetime.now(UTC).isoformat(),
     )
@@ -242,7 +188,7 @@ def _refresh_young_referenced_names(
                 fetch_id = store.record_fetch(
                     source=YOUNG_NAMES_SOURCE,
                     method="GET",
-                    url=YOUNG_API_BASE + YOUNG_TREE_ENDPOINT,
+                    url=source_url("young.tree"),
                     context={
                         "response_sha256": observation.response_sha256,
                         "observed_at": observation.observed_at,
@@ -307,49 +253,8 @@ def _refresh_young_referenced_names(
     )
 
 
-def _young_result(payload: dict[str, Any]) -> dict[str, Any]:
-    result = payload.get("result")
-    if not isinstance(result, dict):
-        raise TypeError("Young endpoint returned no result object")
-    return result
-
-
 def _young_records(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    result = _young_result(payload)
-    records = result.get("records")
-    if records is None and result.get("total") == 0:
-        return []
-    if not isinstance(records, list):
-        raise TypeError("Young endpoint returned non-list records")
-    if any(not isinstance(record, dict) for record in records):
-        raise TypeError("Young endpoint returned a malformed record")
-    return records
-
-
-def _young_total(payload: dict[str, Any]) -> int:
-    result = _young_result(payload)
-    total = result.get("total")
-    if isinstance(total, bool) or not isinstance(total, int):
-        raise TypeError("Young endpoint returned an invalid total")
-    if total < 0:
-        raise ValueError("Young endpoint returned a negative total")
-    return total
-
-
-def _validate_young_record_ids(records: list[dict[str, Any]], *, endpoint: str) -> None:
-    seen_ids: set[str] = set()
-    for record in records:
-        event_id = record.get("id")
-        if isinstance(event_id, bool) or not isinstance(event_id, (int, str)):
-            raise TypeError(f"Young endpoint {endpoint} returned a record without id")
-        normalized_id = str(event_id).strip()
-        if not normalized_id:
-            raise ValueError(f"Young endpoint {endpoint} returned an empty id")
-        if normalized_id in seen_ids:
-            raise ValueError(
-                f"Young endpoint {endpoint} returned duplicate event id {normalized_id}"
-            )
-        seen_ids.add(normalized_id)
+    return payload["result"].get("records") or []
 
 
 def _store_young_event_payload(
@@ -363,13 +268,12 @@ def _store_young_event_payload(
 ) -> int:
     if payload.get("success") is not True:
         raise ValueError(f"Young endpoint {endpoint} reported an unsuccessful result")
-    records = _young_records(payload)
-    total = _young_total(payload)
-    _validate_young_record_ids(records, endpoint=endpoint)
-    if len(records) != total:
+    page = decide_sync("young.event_page", {"payload": payload, "list": endpoint})
+    total = page["total"]
+    count = len(page["ids"])
+    if count != total:
         raise ValueError(
-            f"Young endpoint {endpoint} returned {len(records)} records "
-            f"for total {total}"
+            f"Young endpoint {endpoint} returned {count} records for total {total}"
         )
     fetch_id = store.record_fetch(
         source=source,
@@ -385,20 +289,20 @@ def _store_young_event_payload(
     )
     store.put_metadata(
         {
-            f"{source}_record_count": len(records),
+            f"{source}_record_count": count,
             f"{source}_total": total,
         }
     )
-    return len(records)
+    return count
 
 
 def _young_api_url(endpoint: str, params: dict[str, int | str]) -> str:
-    return f"{YOUNG_API_BASE}{endpoint}?{urlencode(params)}"
+    return source_url("young.events", {"list": endpoint, **params})
 
 
 def _access_token_from_storage(raw: str | None) -> str:
     if not raw:
-        raise RuntimeError(f"Missing Young token storage key {YOUNG_TOKEN_STORAGE_KEY}")
+        raise RuntimeError("Missing Young token in browser local storage")
 
     parsed = json.loads(raw)
     token = parsed.get("value") if isinstance(parsed, dict) else parsed
@@ -411,14 +315,16 @@ async def _prepare_young_session(session: RequestSession) -> None:
     if session.page is None:
         raise RuntimeError("Young scraping requires a browser-backed session")
 
+    controls = await decide("young.browser")
+    signup = await resource_url("young.signup")
     await session.page.goto(
-        YOUNG_SIGNUP_URL,
+        signup,
         wait_until="domcontentloaded",
         timeout=session.timeout_ms,
     )
     handle = await session.page.wait_for_function(
         "key => localStorage.getItem(key)",
-        arg=YOUNG_TOKEN_STORAGE_KEY,
+        arg=controls["token_storage_key"],
         timeout=session.timeout_ms,
     )
     try:
@@ -427,27 +333,8 @@ async def _prepare_young_session(session: RequestSession) -> None:
         await handle.dispose()
     token = _access_token_from_storage(raw_token)
     await session.sync_cookies_from_page()
-    session.client.headers["x-access-token"] = token
-    session.client.headers["referer"] = YOUNG_SIGNUP_URL
-
-
-async def _fetch_young_event_page(
-    session: Any, *, endpoint: str, page_no: int, page_size: int
-) -> dict[str, Any]:
-    payload = await session.get_json(
-        _young_api_url(endpoint, {"pageNo": page_no, "pageSize": page_size})
-    )
-    if not isinstance(payload, dict):
-        raise TypeError(f"Young endpoint {endpoint} returned non-object payload")
-    if payload.get("success") is not True:
-        message = payload.get("message")
-        raise RuntimeError(f"Young endpoint {endpoint} failed: {message}")
-    result = payload.get("result")
-    if not isinstance(result, dict):
-        raise RuntimeError(f"Young endpoint {endpoint} returned no result object")
-    _young_total(payload)
-    _young_records(payload)
-    return payload
+    session.client.headers[controls["auth_header"]] = token
+    session.client.headers["referer"] = signup
 
 
 async def _fetch_young_event_list(
@@ -459,58 +346,33 @@ async def _fetch_young_event_list(
     records: list[dict[str, Any]] = []
     first_payload: dict[str, Any] | None = None
     expected_total: int | None = None
-    seen_ids: set[str] = set()
+    seen_ids: list[str] = []
     page_no = 1
-
     while True:
-        payload = await _fetch_young_event_page(
+        payload = await request_json(
             session,
-            endpoint=endpoint,
-            page_no=page_no,
-            page_size=page_size,
+            "young.events",
+            {"list": endpoint, "pageNo": page_no, "pageSize": page_size},
+        )
+        page = await decide(
+            "young.event_page",
+            {
+                "payload": payload,
+                "list": endpoint,
+                "page_size": page_size,
+                "prior_total": expected_total,
+                "prior_ids": seen_ids,
+            },
         )
         if first_payload is None:
             first_payload = payload
-
-        page_records = _young_records(payload)
-        page_total = _young_total(payload)
-        if expected_total is None:
-            expected_total = page_total
-        elif page_total != expected_total:
-            raise ValueError(f"Young endpoint {endpoint} changed total between pages")
-        if len(page_records) > page_size:
-            raise ValueError(f"Young endpoint {endpoint} returned an oversized page")
-
-        _validate_young_record_ids(page_records, endpoint=endpoint)
-        for record in page_records:
-            normalized_id = str(record["id"]).strip()
-            if normalized_id in seen_ids:
-                raise ValueError(
-                    f"Young endpoint {endpoint} repeated event id {normalized_id}"
-                )
-            seen_ids.add(normalized_id)
-
-        records.extend(page_records)
-        if expected_total == len(records):
-            break
-        if not page_records:
-            raise ValueError(
-                f"Young endpoint {endpoint} ended before returning its total"
-            )
-        if len(records) > expected_total:
-            raise ValueError(
-                f"Young endpoint {endpoint} returned more records than its total"
-            )
+        records.extend(_young_records(payload))
+        if page["done"]:
+            first_payload["result"]["records"] = records
+            return first_payload
+        expected_total = page["total"]
+        seen_ids.extend(page["ids"])
         page_no += 1
-
-    if first_payload is None or expected_total is None:
-        raise RuntimeError(f"Young endpoint {endpoint} returned no pages")
-    if len(records) != expected_total:
-        raise ValueError(
-            f"Young endpoint {endpoint} returned an incomplete record list"
-        )
-    _young_result(first_payload)["records"] = records
-    return first_payload
 
 
 async def collect_young() -> YoungResult:
@@ -525,9 +387,11 @@ async def collect_young() -> YoungResult:
         active, ended = await fetch_in_batches(
             fetch, [YOUNG_ACTIVE_ENDPOINT, YOUNG_ENDED_ENDPOINT], 2, 0.2
         )
-        references, _ = _young_referenced_ids(
-            _young_records(active) + _young_records(ended)
+        reference_result = await decide(
+            "young.references",
+            _young_reference_args(_young_records(active) + _young_records(ended)),
         )
+        references = set(reference_result["ids"])
         names = None
         names_fetch_failed = False
         if references:
@@ -574,9 +438,9 @@ def apply_young(store: SQLiteModelStore, result: YoungResult) -> None:
             "young_events_mode": "full",
             "young_events_synced_at": result.synced_at,
             "young_active_record_count": active_count,
-            "young_active_total": _young_total(result.active),
+            "young_active_total": active_count,
             "young_ended_record_count": ended_count,
-            "young_ended_total": _young_total(result.ended),
+            "young_ended_total": ended_count,
         }
     )
     _refresh_young_referenced_names(

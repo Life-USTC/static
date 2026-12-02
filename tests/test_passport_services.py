@@ -6,7 +6,8 @@ import httpx
 from patchright.async_api import BrowserContext, Page
 
 from src.http import RequestSession
-from src.platforms.passport import CATALOG_SSO_URL, USTCSession
+from src.platforms.passport import USTCSession
+from tests.test_auth import CATALOG_SSO_URL
 
 
 def catalog_callback(request: httpx.Request) -> httpx.Response:

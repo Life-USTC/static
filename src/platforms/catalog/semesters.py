@@ -9,7 +9,6 @@ from sqlalchemy import func, or_, select
 
 from src.batch import fetch_in_batches
 from src.curriculum import (
-    CATALOG_LESSON_URL_PREFIX,
     ENDED_SEMESTER_CACHE_MAX_AGE,
     UPSTREAM_UNAVAILABLE,
     completed_fetch,
@@ -35,6 +34,7 @@ from src.platforms.catalog.api import (
     fetch_semesters_json,
     parse_semesters,
 )
+from src.school_core import resource_url
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import (
     CATALOG_DEPARTMENTS,
@@ -45,9 +45,6 @@ from src.upstream_contracts import (
 )
 
 LOGGER = logging.getLogger(__name__)
-CATALOG_SEMESTER_URL = "https://catalog.ustc.edu.cn/api/teach/semester/list"
-CATALOG_DEPARTMENT_URL = "https://catalog.ustc.edu.cn/api/teach/department/college-tree"
-CATALOG_EXAM_URL_PREFIX = "https://catalog.ustc.edu.cn/api/teach/exam/list"
 CATALOG_EXAM_TIMEOUT_MS = 60_000
 CATALOG_FETCH_CONCURRENCY = 3
 CATALOG_COURSE_TABLE = f"{CATALOG_LESSONS}_course"
@@ -227,10 +224,9 @@ async def _store_catalog_semesters(
     ) != len(set(ids)):
         raise ValueError("Catalog semester response has invalid or duplicate IDs")
     semesters = parse_semesters(payload)
+    url = await resource_url("catalog.semesters")
     store.delete_source_fetches(CATALOG_SEMESTERS)
-    count = store.store_fetched_response(
-        CATALOG_SEMESTERS, CATALOG_SEMESTER_URL, response
-    )
+    count = store.store_fetched_response(CATALOG_SEMESTERS, url, response)
     store.put_metadata({"catalog_teach_semester_list_count": count})
     return response, semesters
 
@@ -248,10 +244,9 @@ async def _store_catalog_departments(
         fetch_context="request",
     )
     response = DepartmentCollegeTreeResponse.model_validate(payload)
+    url = await resource_url("catalog.departments")
     store.delete_source_fetches(CATALOG_DEPARTMENTS)
-    count = store.store_fetched_response(
-        CATALOG_DEPARTMENTS, CATALOG_DEPARTMENT_URL, response
-    )
+    count = store.store_fetched_response(CATALOG_DEPARTMENTS, url, response)
     store.put_metadata({"catalog_teach_department_college_tree_count": count})
 
 
@@ -262,7 +257,7 @@ async def _store_catalog_exams(
     contracts: ObservedContractCollector,
     semester_id: str,
 ) -> None:
-    url = f"{CATALOG_EXAM_URL_PREFIX}/{semester_id}"
+    url = await resource_url("catalog.exams", {"semester": semester_id})
     context = {"semester_id": semester_id}
     try:
         payload = await fetch_exams_json(
@@ -310,7 +305,7 @@ async def _store_catalog_lessons(
     previous_course_ids_by_code: dict[str, int],
     keep_previous: bool,
 ) -> bool:
-    url = f"{CATALOG_LESSON_URL_PREFIX}/{semester_id}"
+    url = await resource_url("catalog.lessons", {"semester": semester_id})
     context = {"semester_id": semester_id}
     try:
         payload = await fetch_courses_json(session=session, semester_id=semester_id)

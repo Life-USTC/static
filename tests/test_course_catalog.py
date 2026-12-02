@@ -12,13 +12,12 @@ import httpx
 
 from src.http import RequestSession
 from src.models.api.catalog_api_teach_course_infos import TeachCourseInfo
-from src.platforms.catalog.courses import (
-    COURSE_INFOS_URL,
-    COURSE_SEARCH_URL,
-    refresh_course_catalog,
-)
+from src.platforms.catalog.courses import refresh_course_catalog
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import CATALOG_COURSE_INFOS as TABLE
+
+COURSE_SEARCH_URL = "https://catalog.ustc.edu.cn/api/teach/course/search?keyword="
+COURSE_INFOS_URL = "https://catalog.ustc.edu.cn/api/teach/course/infos"
 
 
 def summary(code, name="样例", valid=True):
