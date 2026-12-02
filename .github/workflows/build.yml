@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: static-update-${{ github.ref }}
+  group: ${{ github.ref == 'refs/heads/master' && 'static-update' || format('static-update-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
