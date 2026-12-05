@@ -168,8 +168,20 @@ def apply_young_series(
         Column("fetch_id", Integer, ForeignKey("upstream_fetches.id"), nullable=False),
     )
     api_base = decide_sync("young.browser")["api_url"]
+    fetches = store.table("upstream_fetches")
+    if result.parents:
+        old_fetches = list(
+            store.session.scalars(
+                select(fetches.c.id).where(
+                    fetches.c.source == SERIES_SOURCE,
+                    fetches.c.context.in_(
+                        [f"parent_id={parent_id}" for parent_id in result.parents]
+                    ),
+                )
+            )
+        )
+        store.delete_fetches(old_fetches)
     for parent_id, rows in result.parents.items():
-        store.delete_source_fetches(SERIES_SOURCE, context=f"parent_id={parent_id}")
         fetch_id = store.record_fetch(
             source=SERIES_SOURCE,
             method="GET",
