@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from main import _run_builders
@@ -20,6 +21,7 @@ from src.platforms.young import (
     YOUNG_ACTIVE_ENDPOINT,
     YOUNG_ENDED_ENDPOINT,
     YOUNG_ENDED_SOURCE,
+    YOUNG_EVENT_PAYLOADS,
     YOUNG_NAMES_SOURCE,
     YoungReferencedNames,
     YoungResult,
@@ -92,6 +94,40 @@ class FakeYoungSession:
 
 
 class YoungEventStoreTest(unittest.TestCase):
+    def test_stores_exact_event_json_and_removes_it_with_the_source_fetch(self):
+        record: dict[str, object] = {
+            "id": "ended-1",
+            "itemLimitNum": 8,
+            "canSubmitWork": False,
+            "nullable": None,
+            "emptyList": [],
+            "emptyObject": {},
+            "nested": {"enabled": True, "values": ["008", 8, None]},
+        }
+        store = SQLiteModelStore(":memory:")
+        try:
+            with store.transaction():
+                _store_young_event_payload(
+                    store,
+                    source=YOUNG_ENDED_SOURCE,
+                    endpoint=YOUNG_ENDED_ENDPOINT,
+                    payload=_payload([record]),
+                    list_type="ended",
+                    page_size=10,
+                )
+            raw_events = store.table(YOUNG_EVENT_PAYLOADS)
+            raw_json = store.session.execute(
+                select(raw_events.c.payload_json)
+            ).scalar_one()
+            self.assertEqual(json.loads(raw_json), record)
+            self.assertIs(json.loads(raw_json)["canSubmitWork"], False)
+
+            with store.transaction():
+                store.delete_source_fetches(YOUNG_ENDED_SOURCE)
+            self.assertEqual(store.session.execute(select(raw_events)).all(), [])
+        finally:
+            store.close()
+
     def test_store_young_event_payload_records_fetch_and_metadata(self) -> None:
         store = SQLiteModelStore(":memory:")
         try:
