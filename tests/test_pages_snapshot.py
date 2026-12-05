@@ -28,19 +28,34 @@ class PagesSnapshotTest(unittest.TestCase):
             db.executescript("""
                 CREATE TABLE upstream_fetches(id INTEGER PRIMARY KEY, source TEXT);
                 INSERT INTO upstream_fetches VALUES
-                    (1,'jw'),(2,'catalog_teach_course_infos'),(3,'jw_catalog_lesson_infos');
+                    (1,'jw'),(2,'catalog_teach_course_infos'),(3,'jw_catalog_lesson_infos'),
+                    (4,'young_student_series_items'),(5,'young_mobile_item_end_list');
                 CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
                 INSERT INTO metadata VALUES
                     ('legacy','kept'),('catalog_semester_details_461','{}'),('jw_catalog_semester_461','{}'),
                     ('schema_version','6'),('generated_at','2026-11-26T00:00:00+00:00'),
                     ('curriculum_unavailable_semester_ids','401,402'),
-                    ('catalog_exam_unavailable_semester_ids','402');
+                    ('catalog_exam_unavailable_semester_ids','402'),
+                    ('young_series_confirmed_parents','1');
                 CREATE TABLE jw_lessons(
                     fetch_id INTEGER REFERENCES upstream_fetches(id));
                 INSERT INTO jw_lessons VALUES(1);
                 CREATE TABLE catalog_teach_course_infos_desc(fetch_id INTEGER);
                 CREATE TABLE jw_catalog_lesson_infos(fetch_id INTEGER);
                 INSERT INTO jw_catalog_lesson_infos VALUES(3);
+                CREATE TABLE young_event_payloads(
+                    fetch_id INTEGER REFERENCES upstream_fetches(id),
+                    payload_json TEXT);
+                INSERT INTO young_event_payloads VALUES(5,'{"id":"ordinary"}');
+                CREATE TABLE young_student_series_items(
+                    fetch_id INTEGER REFERENCES upstream_fetches(id),
+                    payload_json TEXT);
+                INSERT INTO young_student_series_items
+                    VALUES(4,'{"id":"series-session"}');
+                CREATE TABLE young_mobile_item_end_list_result_records(
+                    fetch_id INTEGER REFERENCES upstream_fetches(id), id TEXT);
+                INSERT INTO young_mobile_item_end_list_result_records
+                    VALUES(5,'ordinary');
             """)
         (self.build / "contract-report.json").touch()
         (self.build / "build-status.json").write_text(
@@ -100,7 +115,7 @@ class PagesSnapshotTest(unittest.TestCase):
         self.assertFalse((pages / "contract-report.json").exists())
         with closing(sqlite3.connect(pages / SNAPSHOT_FILENAME)) as db:
             for query, expected in (
-                ("SELECT id FROM upstream_fetches", [(1,)]),
+                ("SELECT id FROM upstream_fetches ORDER BY id", [(1,), (5,)]),
                 (
                     "SELECT key FROM metadata ORDER BY key",
                     [
@@ -112,12 +127,22 @@ class PagesSnapshotTest(unittest.TestCase):
                     ],
                 ),
                 ("SELECT fetch_id FROM jw_lessons", [(1,)]),
+                (
+                    "SELECT id FROM young_mobile_item_end_list_result_records",
+                    [("ordinary",)],
+                ),
             ):
                 self.assertEqual(db.execute(query).fetchall(), expected, query)
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute("SELECT * FROM catalog_teach_course_infos_desc")
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute("SELECT * FROM jw_catalog_lesson_infos")
+            for table in ("young_event_payloads", "young_student_series_items"):
+                self.assertIsNone(
+                    db.execute(
+                        "SELECT name FROM sqlite_schema WHERE name=?", (table,)
+                    ).fetchone()
+                )
         for source, target in ((pages, restored), (build, legacy)):
             stage(source, target, publish=False)
             self.assertEqual((target / SNAPSHOT_FILENAME).read_bytes(), original)
