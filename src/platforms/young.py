@@ -42,6 +42,7 @@ YOUNG_ENDED_ENDPOINT = "ended"
 YOUNG_ACTIVE_SOURCE = "young_mobile_item_enrolment_list"
 YOUNG_ENDED_SOURCE = "young_mobile_item_end_list"
 YOUNG_NAMES_SOURCE = "young_referenced_organization_names"
+YOUNG_EVENT_PAYLOADS = "young_event_payloads"
 YOUNG_NAMES_SCOPE = "session-visible-tree/referenced-young-records-only"
 
 logger = logging.getLogger(__name__)
@@ -277,6 +278,35 @@ def _store_young_event_payload(
         fetch_id=fetch_id,
         context={"list_type": list_type},
     )
+    # SQLite column affinity and child tables cannot round-trip JSON types.
+    # Keep the original event object alongside the relational projection.
+    raw_events = store.register_table(
+        YOUNG_EVENT_PAYLOADS,
+        Column(
+            "fetch_id", Integer, ForeignKey("upstream_fetches.id"), primary_key=True
+        ),
+        Column("young_id", Text, primary_key=True),
+        Column("payload_json", Text, nullable=False),
+    )
+    if count:
+        store.session.execute(
+            raw_events.insert(),
+            [
+                {
+                    "fetch_id": fetch_id,
+                    "young_id": young_id,
+                    "payload_json": json.dumps(
+                        record,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ),
+                }
+                for young_id, record in zip(
+                    page["ids"], _young_records(payload), strict=True
+                )
+            ],
+        )
     store.put_metadata(
         {
             f"{source}_record_count": count,
