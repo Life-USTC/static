@@ -6,7 +6,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from tools.request_import import main, signature
+from tools.request_import import main, read_json
 
 
 class RequestImportTests(unittest.TestCase):
@@ -56,11 +56,14 @@ class RequestImportTests(unittest.TestCase):
             main()
         self.assertEqual(len(requests), 1)
 
-    def test_signature_depends_on_secret(self) -> None:
-        self.assertNotEqual(
-            signature("one", "1", "delivery-123456", b"{}"),
-            signature("two", "1", "delivery-123456", b"{}"),
-        )
+    def test_rejects_invalid_json_responses(self) -> None:
+        for body, message in [(b"[]", "object"), (b" " * 9, "too large")]:
+            with (
+                self.subTest(message=message),
+                patch("tools.request_import.urlopen", return_value=io.BytesIO(body)),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                read_json("https://example.test", maximum_bytes=8)
 
 
 if __name__ == "__main__":

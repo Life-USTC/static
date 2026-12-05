@@ -15,7 +15,7 @@ def signature(secret: str, timestamp: str, delivery: str, body: bytes) -> str:
     ).hexdigest()
 
 
-def read_json(url: str, *, maximum_bytes: int = 65_536) -> dict:
+def read_json(url: str | Request, *, maximum_bytes: int = 65_536) -> dict:
     with urlopen(url, timeout=30) as response:
         body = response.read(maximum_bytes + 1)
     if len(body) > maximum_bytes:
@@ -64,8 +64,7 @@ def main() -> None:
             "X-Static-Import-Signature": signature(secret, timestamp, delivery, body),
         },
     )
-    with urlopen(request, timeout=30) as response:
-        result = json.load(response)
+    result = read_json(request)
     if result.get("deliveryId") != delivery:
         raise RuntimeError("webhook returned a different delivery ID")
     if result.get("status") not in {"queued", "duplicate"}:
