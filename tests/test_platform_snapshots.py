@@ -32,6 +32,7 @@ from tools.platform_snapshots import (
     merge,
     write_result,
 )
+from tools.snapshot_health import PLATFORM_BUILDERS
 
 NOW = "2026-01-01T00:00:00+00:00"
 LATER = "2026-01-02T00:00:00+00:00"
@@ -107,7 +108,14 @@ def _store_jw_precision_sample(
 
 def _write_status(build: Path, platform: str, *, failed: bool) -> None:
     (build / "build-status.json").write_text(
-        json.dumps({"builders": {platform: {"status": "failed" if failed else "ok"}}}),
+        json.dumps(
+            {
+                "builders": {
+                    name: {"status": "failed" if failed else "ok"}
+                    for name in PLATFORM_BUILDERS[platform]
+                }
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -263,7 +271,10 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
             )
         self._assert_optional_rows(build, event="fresh event", etag='"fresh"')
         status = json.loads((build / "build-status.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(status["builders"]), set(PLATFORMS))
+        self.assertEqual(
+            set(status["builders"]),
+            {name for group in PLATFORM_BUILDERS.values() for name in group},
+        )
         self.assertEqual(status["health"], "complete")
         for platform, path in inputs.items():
             self.assertEqual(path.read_bytes(), originals[platform])

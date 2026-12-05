@@ -169,6 +169,8 @@ jobs:
 
   assemble:
     name: Assemble
+    outputs:
+      snapshot: ${{ steps.pages.outputs.snapshot }}
     if: ${{ !inputs.platform || inputs.platform == 'all' }}
     needs: update
     runs-on: ubuntu-24.04
@@ -239,9 +241,11 @@ jobs:
         run: |
           uv run --no-dev python tools/verify_build.py
       - name: Prepare Pages artifact
+        id: pages
         run: |
           rm -f build/blackboard-cache.json build/jw-cache-ready
           uv run --no-dev python -m tools.pages_snapshot prepare build "$RUNNER_TEMP/static-pages"
+          jq -er '"snapshot=" + ({sha256: .snapshot.sha256, generatedAt} | tojson)' "$RUNNER_TEMP/static-pages/snapshot-manifest.json" >> "$GITHUB_OUTPUT"
       - name: Upload static files as artifact
         id: deployment
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -269,7 +273,7 @@ jobs:
 
   request-import:
     name: Import
-    needs: deploy
+    needs: [assemble, deploy]
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -279,6 +283,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Request production snapshot import
         env:
+          STATIC_IMPORT_SNAPSHOT: ${{ needs.assemble.outputs.snapshot }}
           STATIC_IMPORT_WEBHOOK_URL: ${{ secrets.STATIC_IMPORT_WEBHOOK_URL }}
           STATIC_IMPORT_WEBHOOK_SECRET: ${{ secrets.STATIC_IMPORT_WEBHOOK_SECRET }}
         run: |

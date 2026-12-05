@@ -33,14 +33,22 @@ def main() -> None:
     )
     webhook_url = os.environ["STATIC_IMPORT_WEBHOOK_URL"]
     secret = os.environ["STATIC_IMPORT_WEBHOOK_SECRET"]
-    manifest = read_json(manifest_url)
+    if "STATIC_IMPORT_SNAPSHOT" in os.environ:
+        snapshot = json.loads(os.environ["STATIC_IMPORT_SNAPSHOT"])
+    else:
+        # Manual replay requests the generation currently published by Pages.
+        manifest = read_json(manifest_url)
+        snapshot = {
+            "sha256": manifest["snapshot"]["sha256"],
+            "generatedAt": manifest["generatedAt"],
+        }
     delivery = uuid.uuid4().hex
     timestamp = str(int(time.time()))
     body = json.dumps(
         {
             "manifestUrl": manifest_url,
-            "sha256": manifest["snapshot"]["sha256"],
-            "generatedAt": manifest["generatedAt"],
+            "sha256": snapshot["sha256"],
+            "generatedAt": snapshot["generatedAt"],
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -60,6 +68,8 @@ def main() -> None:
         result = json.load(response)
     if result.get("deliveryId") != delivery:
         raise RuntimeError("webhook returned a different delivery ID")
+    if result.get("status") not in {"queued", "duplicate"}:
+        raise RuntimeError("webhook did not acknowledge the delivery")
     print(json.dumps(result, sort_keys=True))
 
 

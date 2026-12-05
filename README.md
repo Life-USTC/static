@@ -137,7 +137,8 @@ SHA-256 与大小，不重复下载。
 
 Pages 发布成功后，`request-import` 通过 webhook 触发服务端导入。配置项为
 `STATIC_IMPORT_WEBHOOK_URL` 和 `STATIC_IMPORT_WEBHOOK_SECRET`。即使 workflow 成功，
-也应检查 manifest 中的 `health` 和不可用来源。
+也应检查 manifest 中的 `health` 和不可用来源。通知携带本次 Pages 构建的原始 SQLite SHA-256 和生成时间。
+`Import` 步骤成功表示通知已入队；数据库提交与缓存刷新结果由 [Bridge worker](https://github.com/Life-USTC/static-import-bridge) 记录。
 
 本地检查使用 `uv run ruff check .`、`uv run ruff format --check .` 和
 `uv run ty check .`。离线测试使用 `uv run python -m unittest discover -s tests -q`。

@@ -13,7 +13,7 @@ class RequestImportTests(unittest.TestCase):
     def test_main_posts_signed_manifest_identity(self) -> None:
         sha256 = "a" * 64
         manifest = {
-            "snapshot": {"sha256": sha256},
+            "sha256": sha256,
             "generatedAt": "2026-11-26T00:00:00Z",
         }
         requests = []
@@ -30,8 +30,6 @@ class RequestImportTests(unittest.TestCase):
 
         def open_url(request, timeout):
             self.assertEqual(timeout, 30)
-            if isinstance(request, str):
-                return Response(manifest)
             requests.append(request)
             body = request.data
             timestamp = request.headers["X-static-import-timestamp"]
@@ -42,10 +40,12 @@ class RequestImportTests(unittest.TestCase):
                 hashlib.sha256,
             ).hexdigest()
             self.assertEqual(request.headers["X-static-import-signature"], expected)
+            self.assertEqual(json.loads(body)["generatedAt"], manifest["generatedAt"])
             self.assertEqual(json.loads(body)["sha256"], sha256)
             return Response({"status": "queued", "deliveryId": delivery})
 
         environment = {
+            "STATIC_IMPORT_SNAPSHOT": json.dumps(manifest),
             "STATIC_IMPORT_WEBHOOK_URL": "https://static-import.example.test/api/static-import",
             "STATIC_IMPORT_WEBHOOK_SECRET": "test-secret",
         }

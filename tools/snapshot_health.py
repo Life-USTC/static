@@ -20,9 +20,11 @@ PLATFORM_BUILDERS = {
 
 
 def build_health(builders: dict[str, dict[str, str]]) -> str:
+    expected = {name for names in PLATFORM_BUILDERS.values() for name in names}
     return (
         "complete"
-        if builders and all(row.get("status") == "ok" for row in builders.values())
+        if builders.keys() == expected
+        and all(row.get("status") == "ok" for row in builders.values())
         else "degraded"
     )
 
