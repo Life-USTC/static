@@ -14,6 +14,7 @@ from tools.pages_snapshot import (
     SNAPSHOT_FILENAME,
     stage,
 )
+from tools.snapshot_health import PLATFORM_BUILDERS
 
 
 class PagesSnapshotTest(unittest.TestCase):
@@ -43,7 +44,15 @@ class PagesSnapshotTest(unittest.TestCase):
             """)
         (self.build / "contract-report.json").touch()
         (self.build / "build-status.json").write_text(
-            json.dumps({"builders": {"curriculum": {"status": "ok"}}})
+            json.dumps(
+                {
+                    "builders": {
+                        name: {"status": "ok"}
+                        for group in PLATFORM_BUILDERS.values()
+                        for name in group
+                    }
+                }
+            )
         )
 
     def test_package_and_restore_current_and_legacy_formats(self):

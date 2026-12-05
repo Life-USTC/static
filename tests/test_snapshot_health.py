@@ -3,10 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.snapshot_health import PLATFORM_BUILDERS, incomplete_collectors
+from tools.snapshot_health import PLATFORM_BUILDERS, build_health, incomplete_collectors
 
 
 class CollectorCompletenessTest(unittest.TestCase):
+    def test_partial_success_is_degraded_at_publication(self):
+        self.assertEqual(build_health({"jw": {"status": "ok"}}), "degraded")
+
     def test_all_collectors_must_report_fresh_success(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
