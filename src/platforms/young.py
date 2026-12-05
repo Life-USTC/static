@@ -25,6 +25,11 @@ from src.platforms.passport import (
     USTCSession,
     _service_redirects,
 )
+from src.platforms.young_series import (
+    YoungSeriesResult,
+    apply_young_series,
+    fetch_young_series,
+)
 from src.school_core import (
     decide,
     decide_sync,
@@ -62,6 +67,7 @@ class YoungResult(BaseModel):
     names: YoungReferencedNames | None
     names_fetch_failed: bool
     synced_at: str
+    series: YoungSeriesResult | None = None
 
 
 def _young_reference_args(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -387,9 +393,20 @@ async def collect_young() -> YoungResult:
         active, ended = await fetch_in_batches(
             fetch, [YOUNG_ACTIVE_ENDPOINT, YOUNG_ENDED_ENDPOINT], 2, 0.2
         )
+        student_records = _young_records(active) + _young_records(ended)
+        series = await fetch_young_series(session, student_records)
+        if series is not None:
+            logger.info(
+                "Young series detail: %d confirmed parents, %d requests failed",
+                len(series.parents),
+                series.failed_count,
+            )
+            student_records.extend(
+                row for rows in series.parents.values() for row in rows
+            )
         reference_result = await decide(
             "young.references",
-            _young_reference_args(_young_records(active) + _young_records(ended)),
+            _young_reference_args(student_records),
         )
         references = set(reference_result["ids"])
         names = None
@@ -408,13 +425,19 @@ async def collect_young() -> YoungResult:
         names=names,
         names_fetch_failed=names_fetch_failed,
         synced_at=datetime.now(UTC).isoformat(),
+        series=series,
     )
 
 
 def apply_young(store: SQLiteModelStore, result: YoungResult) -> None:
-    references, references_complete = _young_referenced_ids(
-        _young_records(result.active) + _young_records(result.ended)
-    )
+    student_records = _young_records(result.active) + _young_records(result.ended)
+    if result.series is not None:
+        student_records.extend(
+            apply_young_series(store, result.series, result.synced_at)
+        )
+    references, references_complete = _young_referenced_ids(student_records)
+    if result.series is not None and result.series.failed_count:
+        references_complete = False
     store.delete_source_fetches(YOUNG_ACTIVE_SOURCE)
     active_count = _store_young_event_payload(
         store,

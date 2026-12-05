@@ -1,0 +1,207 @@
+"""Student-visible sessions expanded from a published Young series."""
+
+import json
+from urllib.parse import urlencode
+
+import httpx
+from pydantic import BaseModel, ConfigDict, JsonValue
+from sqlalchemy import Column, ForeignKey, Integer, Text, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from src.batch import fetch_in_batches
+from src.http import RequestSession
+from src.school_core import decide, decide_sync
+from src.sqlite_store import SQLiteModelStore
+
+SERIES_SOURCE = "young_student_series_items"
+SERIES_PATH = "item/scItem/selectSignChirdItem"
+
+# The student endpoint includes workflow and budget fields beside the activity
+# facts. Keep only the fields used for catalog display and import.
+CATALOG_FIELDS = frozenset(
+    [
+        "id",
+        "pid",
+        "itemName",
+        "itemCategory",
+        "itemCategory_dictText",
+        "module",
+        "module_dictText",
+        "form",
+        "form_dictText",
+        "activityLevel",
+        "activityLevel_dictText",
+        "businessDeptId",
+        "businessDeptName",
+        "organizer",
+        "organizer_dictText",
+        "sponsor",
+        "sponsor_dictText",
+        "itemStatus",
+        "itemStatus_dictText",
+        "applyStatus",
+        "needApply",
+        "placeInfo",
+        "pic",
+        "validHour",
+        "hours",
+        "peopleNum",
+        "applyNum",
+        "st",
+        "et",
+        "applySt",
+        "applyEt",
+        "baseContent",
+        "conceive",
+        "nj",
+        "duration",
+        "serviceHour",
+        "sumHours",
+        "sumPersons",
+        "partakeNum",
+        "favCount",
+        "itemLimitNum",
+        "createTime",
+        "auditTime",
+        "updateTime",
+        "itemLable",
+        "applyRange",
+        "rangeDeptIds",
+        "needSignInfo",
+        "attaType",
+        "onlineStatus",
+        "onlineMeetingApp",
+        "ewSponsor",
+    ]
+)
+
+
+class YoungSeriesResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    parents: dict[str, list[dict[str, JsonValue]]]
+    failed_count: int
+
+
+def _series_url(api_base: str, parent_id: str) -> str:
+    return f"{api_base}{SERIES_PATH}?{urlencode({'id': parent_id})}"
+
+
+def _student_sessions(payload: object, parent_id: str) -> list[dict[str, JsonValue]]:
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise ValueError("Young series request was unsuccessful")
+    records = payload.get("result")
+    if not isinstance(records, list):
+        raise ValueError("Young series result must contain a list")
+
+    sessions = []
+    seen = set()
+    for row in records:
+        if not isinstance(row, dict) or row.get("pid") != parent_id:
+            raise ValueError("Young series returned a session with a different parent")
+        identifier = row.get("id")
+        if (
+            not isinstance(identifier, str)
+            or not identifier
+            or identifier == parent_id
+            or identifier in seen
+        ):
+            raise ValueError("Young series returned an invalid or duplicate session ID")
+        seen.add(identifier)
+        if str(row.get("delFlag")) == "1" or any(
+            str(row.get(key)) in {"-2", "-1"} for key in ("itemStatus", "examineStatus")
+        ):
+            continue
+        selected = {key: value for key, value in row.items() if key in CATALOG_FIELDS}
+        dto = row.get("itemPlaceDTO")
+        if isinstance(dto, dict) and isinstance(dto.get("places"), list):
+            selected["itemPlaceDTO"] = {
+                "places": [
+                    {
+                        key: value
+                        for key, value in place.items()
+                        if key in {"placeInfo", "placeSt", "placeEt"}
+                    }
+                    for place in dto["places"]
+                    if isinstance(place, dict)
+                ]
+            }
+        sessions.append(selected)
+    return sessions
+
+
+async def fetch_young_series(
+    session: RequestSession,
+    student_records: list[dict],
+) -> YoungSeriesResult | None:
+    parent_ids = {
+        str(row["id"])
+        for row in student_records
+        if str(row.get("itemCategory")) == "1" and row.get("id")
+    }
+    if not parent_ids:
+        return None
+
+    api_base = (await decide("young.browser"))["api_url"]
+
+    async def fetch(parent_id: str):
+        try:
+            payload = await session.get_json(_series_url(api_base, parent_id))
+            return parent_id, _student_sessions(payload, parent_id)
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            return parent_id, None
+
+    results = await fetch_in_batches(fetch, sorted(parent_ids), 3, 0.9)
+    parents = {key: rows for key, rows in results if rows is not None}
+    return YoungSeriesResult(parents=parents, failed_count=len(results) - len(parents))
+
+
+def apply_young_series(
+    store: SQLiteModelStore, result: YoungSeriesResult, synced_at: str
+) -> list[dict[str, JsonValue]]:
+    table = store.register_table(
+        SERIES_SOURCE,
+        Column("parent_id", Text, primary_key=True),
+        Column("young_id", Text, primary_key=True),
+        Column("payload_json", Text, nullable=False),
+        Column("observed_at", Text, nullable=False),
+        Column("fetch_id", Integer, ForeignKey("upstream_fetches.id"), nullable=False),
+    )
+    api_base = decide_sync("young.browser")["api_url"]
+    for parent_id, rows in result.parents.items():
+        store.delete_source_fetches(SERIES_SOURCE, context=f"parent_id={parent_id}")
+        fetch_id = store.record_fetch(
+            source=SERIES_SOURCE,
+            method="GET",
+            url=_series_url(api_base, parent_id),
+            context={"parent_id": parent_id},
+        )
+        if rows:
+            store.session.execute(
+                sqlite_insert(table),
+                [
+                    {
+                        "parent_id": parent_id,
+                        "young_id": row["id"],
+                        "payload_json": json.dumps(
+                            row,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        ),
+                        "observed_at": synced_at,
+                        "fetch_id": fetch_id,
+                    }
+                    for row in rows
+                ],
+            )
+    store.put_metadata(
+        {
+            "young_series_confirmed_parents": len(result.parents),
+            "young_series_failed_parents": result.failed_count,
+        }
+    )
+    return [
+        json.loads(value)
+        for value in store.session.scalars(select(table.c.payload_json))
+    ]
