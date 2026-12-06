@@ -30,6 +30,13 @@ from src.platforms.young_series import (
     YoungSeriesResult,
     apply_young_series,
     fetch_young_series,
+    young_catalog_fields,
+)
+from src.platforms.young_title_history import (
+    TITLE_HISTORY_FILTER,
+    YoungTitleHistory,
+    is_student_ended_record,
+    store_young_title_history,
 )
 from src.school_core import (
     decide,
@@ -70,6 +77,7 @@ class YoungResult(BaseModel):
     names_fetch_failed: bool
     synced_at: str
     series: YoungSeriesResult | None = None
+    title_history: YoungTitleHistory | None = None
 
 
 def _young_reference_args(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -375,7 +383,7 @@ async def _prepare_young_session(session: RequestSession) -> bool:
 
 
 async def _fetch_young_event_list(
-    session: Any, *, endpoint: str, page_size: int = 3000
+    session: Any, *, endpoint: str, page_size: int = 3000, title: str | None = None
 ) -> dict[str, Any]:
     if page_size < 1:
         raise ValueError("Young page size must be positive")
@@ -386,11 +394,13 @@ async def _fetch_young_event_list(
     seen_ids: list[str] = []
     page_no = 1
     while True:
-        payload = await request_json(
-            session,
-            "young.events",
-            {"list": endpoint, "pageNo": page_no, "pageSize": page_size},
-        )
+        params = {"list": endpoint, "pageNo": page_no, "pageSize": page_size}
+        if title is None:
+            payload = await request_json(session, "young.events", params)
+        else:
+            request = await describe("young.events", params)
+            url = httpx.URL(request["url"]).copy_merge_params({"itemName": title})
+            payload = await session.get_json(str(url))
         page = await decide(
             "young.event_page",
             {
@@ -412,6 +422,19 @@ async def _fetch_young_event_list(
         page_no += 1
 
 
+async def _fetch_young_title_search(session: RequestSession) -> list[dict] | None:
+    try:
+        payload = await _fetch_young_event_list(
+            session, endpoint=YOUNG_ENDED_ENDPOINT, title=TITLE_HISTORY_FILTER
+        )
+        return _young_records(payload)
+    except (httpx.HTTPError, RuntimeError, ValueError) as error:
+        logger.warning(
+            "Young student title search unavailable: %s", type(error).__name__
+        )
+        return None
+
+
 async def collect_young() -> YoungResult:
     async with USTCSession(after_login_services=False) as session:
         await _prepare_young_session(session)
@@ -425,9 +448,11 @@ async def collect_young() -> YoungResult:
             fetch, [YOUNG_ACTIVE_ENDPOINT, YOUNG_ENDED_ENDPOINT], 2, 0.2
         )
         student_records = _young_records(active) + _young_records(ended)
+        searched = await _fetch_young_title_search(session)
+        eligible = [row for row in searched or [] if is_student_ended_record(row)]
         series = await fetch_young_series(
             session,
-            student_records,
+            student_records + eligible,
             published_parent_ids=await published_young_series_ids(),
         )
         if series is not None:
@@ -443,6 +468,22 @@ async def collect_young() -> YoungResult:
             )
             student_records.extend(
                 row for rows in series.parents.values() for row in rows
+            )
+        title_history = None
+        if searched is not None:
+            known = {row["id"] for row in student_records}
+            supplemental = [
+                young_catalog_fields(row) for row in eligible if row["id"] not in known
+            ]
+            title_history = YoungTitleHistory(
+                matched_count=len(searched), records=supplemental
+            )
+            student_records.extend(supplemental)
+            logger.info(
+                "Young student title search: %d matched, %d additional, %d excluded",
+                len(searched),
+                len(supplemental),
+                len(searched) - len(eligible),
             )
         reference_result = await decide(
             "young.references",
@@ -466,6 +507,7 @@ async def collect_young() -> YoungResult:
         names_fetch_failed=names_fetch_failed,
         synced_at=datetime.now(UTC).isoformat(),
         series=series,
+        title_history=title_history,
     )
 
 
@@ -475,6 +517,14 @@ def apply_young(store: SQLiteModelStore, result: YoungResult) -> None:
         student_records.extend(
             apply_young_series(store, result.series, result.synced_at)
         )
+    if result.title_history is not None:
+        title_url = httpx.URL(
+            _young_api_url(
+                YOUNG_ENDED_ENDPOINT, {"pageNo": 1, "pageSize": YOUNG_PAGE_SIZE}
+            )
+        ).copy_merge_params({"itemName": TITLE_HISTORY_FILTER})
+        store_young_title_history(store, result.title_history, str(title_url))
+        student_records.extend(result.title_history.records)
     references, references_complete = _young_referenced_ids(student_records)
     if result.series is not None and result.series.failed_count:
         references_complete = False
