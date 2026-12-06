@@ -103,6 +103,24 @@ def _series_url(api_base: str, parent_id: str) -> str:
     return f"{api_base}{SERIES_PATH}?{urlencode({'id': parent_id})}"
 
 
+def young_catalog_fields(row: dict) -> dict[str, JsonValue]:
+    selected = {key: value for key, value in row.items() if key in CATALOG_FIELDS}
+    dto = row.get("itemPlaceDTO")
+    if isinstance(dto, dict) and isinstance(dto.get("places"), list):
+        selected["itemPlaceDTO"] = {
+            "places": [
+                {
+                    key: value
+                    for key, value in place.items()
+                    if key in {"placeInfo", "placeSt", "placeEt"}
+                }
+                for place in dto["places"]
+                if isinstance(place, dict)
+            ]
+        }
+    return selected
+
+
 def _student_sessions(payload: object, parent_id: str) -> list[dict[str, JsonValue]]:
     if not isinstance(payload, dict) or payload.get("success") is not True:
         raise ValueError("Young series request was unsuccessful")
@@ -128,21 +146,7 @@ def _student_sessions(payload: object, parent_id: str) -> list[dict[str, JsonVal
             str(row.get(key)) in {"-2", "-1"} for key in ("itemStatus", "examineStatus")
         ):
             continue
-        selected = {key: value for key, value in row.items() if key in CATALOG_FIELDS}
-        dto = row.get("itemPlaceDTO")
-        if isinstance(dto, dict) and isinstance(dto.get("places"), list):
-            selected["itemPlaceDTO"] = {
-                "places": [
-                    {
-                        key: value
-                        for key, value in place.items()
-                        if key in {"placeInfo", "placeSt", "placeEt"}
-                    }
-                    for place in dto["places"]
-                    if isinstance(place, dict)
-                ]
-            }
-        sessions.append(selected)
+        sessions.append(young_catalog_fields(row))
     return sessions
 
 

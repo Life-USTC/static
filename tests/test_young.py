@@ -249,6 +249,9 @@ class YoungEventFetchTest(unittest.IsolatedAsyncioTestCase):
 @patch(
     "src.platforms.young.published_young_series_ids", new=AsyncMock(return_value=set())
 )
+@patch(
+    "src.platforms.young._fetch_young_title_search", new=AsyncMock(return_value=None)
+)
 class YoungEventRefreshTest(unittest.IsolatedAsyncioTestCase):
     def _write_snapshot(
         self,
@@ -482,6 +485,9 @@ class FakeTreeHTTP:
 @patch(
     "src.platforms.young.published_young_series_ids", new=AsyncMock(return_value=set())
 )
+@patch(
+    "src.platforms.young._fetch_young_title_search", new=AsyncMock(return_value=None)
+)
 class YoungLoginTest(unittest.IsolatedAsyncioTestCase):
     service = "https://young.ustc.edu.cn/login/sc-wisdom-group-learning/"
     exchange = "/login/wisdom-group-learning-bg/cas/client/checkSsoLogin"
@@ -644,6 +650,9 @@ def _seed_names(store, names):
 
 @patch(
     "src.platforms.young.published_young_series_ids", new=AsyncMock(return_value=set())
+)
+@patch(
+    "src.platforms.young._fetch_young_title_search", new=AsyncMock(return_value=None)
 )
 class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
     def test_references_keep_opaque_arrays_and_only_split_id_csv(self):

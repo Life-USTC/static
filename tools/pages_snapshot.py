@@ -42,7 +42,11 @@ TERM_METADATA = re.compile(r"catalog_semester_details_[0-9]+$")
 DIAGNOSTICS = (".*", "*.observed.schema.json", "contract-report.json")
 # Bridge reads the exact gzip snapshot. These tables would duplicate Young
 # payloads in the legacy SQLite file without serving existing legacy readers.
-FULL_ONLY_YOUNG = {"young_event_payloads", "young_student_series_items"}
+FULL_ONLY_YOUNG = {
+    "young_event_payloads",
+    "young_student_series_items",
+    "young_student_title_history",
+}
 
 
 def _omitted_from_legacy(name: str | None) -> bool:
@@ -58,7 +62,11 @@ def _omitted_from_legacy(name: str | None) -> bool:
 
 def _legacy_metadata_excluded(name: str | None) -> bool:
     return _omitted_from_legacy(name) or bool(
-        name and (name.startswith("young_series_") or TERM_METADATA.match(name))
+        name
+        and (
+            name.startswith(("young_series_", "young_title_history_"))
+            or TERM_METADATA.match(name)
+        )
     )
 
 
