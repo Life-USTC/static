@@ -25,6 +25,7 @@ from src.platforms.passport import (
     USTCSession,
     _service_redirects,
 )
+from src.platforms.young_archive import published_young_series_ids
 from src.platforms.young_series import (
     YoungSeriesResult,
     apply_young_series,
@@ -424,12 +425,21 @@ async def collect_young() -> YoungResult:
             fetch, [YOUNG_ACTIVE_ENDPOINT, YOUNG_ENDED_ENDPOINT], 2, 0.2
         )
         student_records = _young_records(active) + _young_records(ended)
-        series = await fetch_young_series(session, student_records)
+        series = await fetch_young_series(
+            session,
+            student_records,
+            published_parent_ids=await published_young_series_ids(),
+        )
         if series is not None:
             logger.info(
                 "Young series detail: %d confirmed parents, %d requests failed",
                 len(series.parents),
                 series.failed_count,
+            )
+            logger.info(
+                "Young history: %d archived series checked, %d with sessions",
+                series.archived_checked,
+                series.archived_with_sessions,
             )
             student_records.extend(
                 row for rows in series.parents.values() for row in rows

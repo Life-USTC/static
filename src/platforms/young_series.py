@@ -15,6 +15,20 @@ from src.sqlite_store import SQLiteModelStore
 
 SERIES_SOURCE = "young_student_series_items"
 SERIES_PATH = "item/scItem/selectSignChirdItem"
+DETAIL_PATH = "item/scItem/queryById"
+ARCHIVED_PARENT_STATES = {
+    "-3",
+    "10",
+    "26",
+    "28",
+    "30",
+    "31",
+    "32",
+    "33",
+    "34",
+    "35",
+    "40",
+}
 
 # The student endpoint includes workflow and budget fields beside the activity
 # facts. Keep only the fields used for catalog display and import.
@@ -81,6 +95,8 @@ class YoungSeriesResult(BaseModel):
 
     parents: dict[str, list[dict[str, JsonValue]]]
     failed_count: int
+    archived_checked: int = 0
+    archived_with_sessions: int = 0
 
 
 def _series_url(api_base: str, parent_id: str) -> str:
@@ -133,13 +149,16 @@ def _student_sessions(payload: object, parent_id: str) -> list[dict[str, JsonVal
 async def fetch_young_series(
     session: RequestSession,
     student_records: list[dict],
+    *,
+    published_parent_ids: set[str] | None = None,
 ) -> YoungSeriesResult | None:
     parent_ids = {
         str(row["id"])
         for row in student_records
         if str(row.get("itemCategory")) == "1" and row.get("id")
     }
-    if not parent_ids:
+    archived_ids = (published_parent_ids or set()) - parent_ids
+    if not parent_ids and not archived_ids:
         return None
 
     api_base = (await decide("young.browser"))["api_url"]
@@ -147,13 +166,42 @@ async def fetch_young_series(
     async def fetch(parent_id: str):
         try:
             payload = await session.get_json(_series_url(api_base, parent_id))
-            return parent_id, _student_sessions(payload, parent_id)
+            sessions = _student_sessions(payload, parent_id)
+            if parent_id in archived_ids and sessions:
+                details = await session.get_json(
+                    f"{api_base}{DETAIL_PATH}?{urlencode({'id': parent_id})}"
+                )
+                if not _is_visible_archived_parent(details, parent_id):
+                    return parent_id, None
+            return parent_id, sessions
         except (httpx.HTTPError, RuntimeError, ValueError):
             return parent_id, None
 
-    results = await fetch_in_batches(fetch, sorted(parent_ids), 3, 0.9)
+    results = await fetch_in_batches(
+        fetch, [*sorted(parent_ids), *sorted(archived_ids)], 3, 0.9
+    )
     parents = {key: rows for key, rows in results if rows is not None}
-    return YoungSeriesResult(parents=parents, failed_count=len(results) - len(parents))
+    return YoungSeriesResult(
+        parents=parents,
+        failed_count=len(results) - len(parents),
+        archived_checked=len(archived_ids),
+        archived_with_sessions=sum(bool(parents.get(key)) for key in archived_ids),
+    )
+
+
+def _is_visible_archived_parent(payload: object, parent_id: str) -> bool:
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        return False
+    item = payload.get("result")
+    return (
+        isinstance(item, dict)
+        and item.get("id") == parent_id
+        and str(item.get("itemCategory")) == "1"
+        and str(item.get("delFlag")) == "0"
+        and str(item.get("putaway")) == "0"
+        and str(item.get("itemStatus")) in ARCHIVED_PARENT_STATES
+        and str(item.get("examineStatus")) in ARCHIVED_PARENT_STATES
+    )
 
 
 def apply_young_series(
@@ -211,6 +259,8 @@ def apply_young_series(
         {
             "young_series_confirmed_parents": len(result.parents),
             "young_series_failed_parents": result.failed_count,
+            "young_series_archived_checked": result.archived_checked,
+            "young_series_archived_with_sessions": result.archived_with_sessions,
         }
     )
     return [

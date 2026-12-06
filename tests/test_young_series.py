@@ -1,14 +1,17 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import httpx
 from sqlalchemy import select
 
+from src.http import RequestSession
 from src.platforms.young_series import (
     SERIES_SOURCE,
     YoungSeriesResult,
     _student_sessions,
     apply_young_series,
+    fetch_young_series,
 )
 from src.sqlite_store import SQLiteModelStore
 
@@ -76,3 +79,45 @@ class YoungSeriesTest(unittest.TestCase):
                     self.assertEqual(json.loads(payload)["id"], "session-two")
             finally:
                 store.close()
+
+
+class YoungSeriesArchiveTest(unittest.IsolatedAsyncioTestCase):
+    async def test_archived_parent_requires_matching_visible_school_detail(self):
+        seen = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            parent = request.url.params["id"]
+            details = request.url.path.endswith("/queryById")
+            seen.append((parent, details))
+            if details:
+                row = {
+                    "id": parent,
+                    "itemCategory": "1",
+                    "delFlag": 0,
+                    "putaway": "1" if parent == "withdrawn" else "0",
+                    "itemStatus": 40,
+                    "examineStatus": 40,
+                }
+            else:
+                row = [{"id": "child-" + parent, "pid": parent, "itemStatus": 34}]
+            return httpx.Response(200, json={"success": True, "result": row})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with patch(
+                "src.platforms.young_series.decide",
+                new=AsyncMock(
+                    return_value={"api_url": "https://young.ustc.edu.cn/api/"}
+                ),
+            ):
+                result = await fetch_young_series(
+                    RequestSession(client=client, page=None),
+                    [{"id": "current", "itemCategory": "1"}],
+                    published_parent_ids={"current", "old", "withdrawn"},
+                )
+        assert result is not None
+        self.assertEqual(set(result.parents), {"current", "old"})
+        self.assertEqual(result.archived_checked, 2)
+        self.assertEqual(result.archived_with_sessions, 1)
+        self.assertEqual(result.failed_count, 1)
+        self.assertNotIn(("current", True), seen)
+        self.assertEqual(seen.count(("current", False)), 1)
