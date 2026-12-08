@@ -21,7 +21,7 @@ dependencies = [
 dev = [
     "coverage>=7.18.0",
     "ruff>=0.17.6",
-    "ty>=1.0.0",
+    "ty>=1.2.0",
 ]
 
 [tool.ruff]
