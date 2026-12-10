@@ -4,8 +4,10 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -133,6 +135,22 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _compress_snapshot(snapshot: Path, destination: Path) -> None:
+    pigz = shutil.which("pigz")
+    workers = min(4, os.process_cpu_count() or 1)
+    with snapshot.open("rb") as raw, destination.open("wb") as output:
+        if pigz and workers > 1:
+            subprocess.run(
+                [pigz, "-9", "-n", "-p", str(workers), "-c"],
+                stdin=raw,
+                stdout=output,
+                check=True,
+            )
+            return
+        with gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as archive:
+            shutil.copyfileobj(raw, archive)
+
+
 def _semester_ids(metadata: dict[str, str], key: str) -> list[int]:
     return [int(value) for value in metadata.get(key, "").split(",") if value]
 
@@ -203,14 +221,7 @@ def stage(source: Path, target: Path, *, publish: bool) -> None:
                 .limit(1)
             ).first()
             if publish:
-                with (
-                    snapshot.open("rb") as raw,
-                    (staged / FULL_SNAPSHOT_FILENAME).open("wb") as output,
-                    gzip.GzipFile(
-                        filename="", fileobj=output, mode="wb", mtime=0
-                    ) as archive,
-                ):
-                    shutil.copyfileobj(raw, archive)
+                _compress_snapshot(snapshot, staged / FULL_SNAPSHOT_FILENAME)
                 _write_manifest(staged, db, metadata)
         if publish:
             with snapshot_connection(snapshot, foreign_keys=False) as db:
