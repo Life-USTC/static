@@ -9,6 +9,19 @@ from src.sqlite_store import SQLiteModelStore
 
 
 class SQLiteModelStoreCacheTest(unittest.TestCase):
+    def test_rejects_collector_time_without_a_timezone(self) -> None:
+        with closing(SQLiteModelStore(":memory:")) as store:
+            with self.assertRaisesRegex(ValueError, "timezone"):
+                store.record_fetch(
+                    source="source",
+                    method="GET",
+                    url="https://example.test",
+                    fetched_at="2026-01-01T00:00:00",
+                )
+            self.assertIsNone(
+                store.conn.execute("SELECT 1 FROM upstream_fetches").fetchone()
+            )
+
     def test_can_reopen_existing_store_without_resetting_it(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "snapshot.sqlite"

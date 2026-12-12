@@ -114,6 +114,7 @@ class YoungEventStoreTest(unittest.TestCase):
                     payload=_payload([record]),
                     list_type="ended",
                     page_size=10,
+                    synced_at="2026-01-01T00:00:00+00:00",
                 )
             raw_events = store.table(YOUNG_EVENT_PAYLOADS)
             raw_json = store.session.execute(
@@ -147,6 +148,7 @@ class YoungEventStoreTest(unittest.TestCase):
                 },
                 list_type="ended",
                 page_size=3000,
+                synced_at="2026-01-01T00:00:00+00:00",
             )
 
             fetch = store.conn.execute(
@@ -269,6 +271,7 @@ class YoungEventRefreshTest(unittest.IsolatedAsyncioTestCase):
                 payload=_payload([{"id": "ended-1", "itemName": item_name}]),
                 list_type="ended",
                 page_size=3000,
+                synced_at=young_synced_at or "2026-01-01T00:00:00+00:00",
             )
             store.put_metadata(
                 {
@@ -741,11 +744,15 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 _names_metadata(store)["young_names_last_attempt"], "partial"
             )
-            fetches = store.conn.execute(
-                "SELECT id,source FROM upstream_fetches ORDER BY id"
-            ).fetchall()
-            self.assertEqual(len(fetches), 2)
-            self.assertTrue(all(row[1] == YOUNG_NAMES_SOURCE for row in fetches))
+            self.assertCountEqual(
+                store.conn.execute(
+                    "SELECT source, fetched_at FROM upstream_fetches"
+                ).fetchall(),
+                [
+                    (YOUNG_NAMES_SOURCE, "2030-01-01T00:00:00+00:00"),
+                    (YOUNG_NAMES_SOURCE, "2030-01-02T00:00:00+00:00"),
+                ],
+            )
         finally:
             store.close()
 
@@ -861,6 +868,7 @@ class YoungReferencedNamesTest(unittest.IsolatedAsyncioTestCase):
                 payload=_payload([{"id": "event", "itemName": "new healthy event"}]),
                 list_type="ended",
                 page_size=3000,
+                synced_at="2030-01-02T00:00:00+00:00",
             )
             with patch.object(
                 store, "put_metadata", side_effect=fail_after_orphan_delete

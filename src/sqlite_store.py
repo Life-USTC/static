@@ -301,7 +301,13 @@ class SQLiteModelStore:
         context: Mapping[str, Scalar | None] | None = None,
         ok: bool = True,
         error: str | None = None,
+        fetched_at: str | None = None,
     ) -> int:
+        # Detached collectors can finish well before the snapshot is assembled.
+        if fetched_at is None:
+            fetched_at = datetime.now(UTC).isoformat()
+        elif datetime.fromisoformat(fetched_at).tzinfo is None:
+            raise ValueError("Fetch timestamp must include a timezone")
         fetch = self.model("upstream_fetches")(
             source=source,
             method=method,
@@ -315,7 +321,7 @@ class SQLiteModelStore:
             ),
             ok=int(ok),
             error=error,
-            fetched_at=datetime.now(UTC).isoformat(),
+            fetched_at=fetched_at,
         )
         self.session.add(fetch)
         self.session.flush()
