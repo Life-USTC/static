@@ -17,6 +17,9 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 | `bus_data*.json` / `geo_data.json` / `building_img_rules.json` / `feed_source.json` / `imgs/` | 校车、地理、建筑图规则、订阅源元数据与图片 |
 | `room_maps.json` / `imgs/rooms/` | 由 `room_map_annotations.json` 生成的、按房间高亮的楼层图 |
 
+构建环境可用 `pigz` 时，完整 SQLite 快照最多用四个线程压缩。其他环境使用 Python gzip。
+manifest 记录实际发布的压缩包及解压后的快照校验值。
+
 房间高亮覆盖 `building_img_rules.json` 引用的 40 张楼层图中明确标注房号的 246 个房间；未标注房号的
 空间不推测编号，查询时仍返回楼层概览。房间边界保存在 `static/room_map_annotations.json`，
 构建时生成完整楼层图，保留周边位置供定位。
