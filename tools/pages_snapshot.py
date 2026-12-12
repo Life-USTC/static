@@ -24,7 +24,7 @@ from sqlalchemy import (
 
 from src.sqlite_backend import begin_sqlite_transaction, sqlite_driver
 from src.sqlite_store import SNAPSHOT_FILENAME
-from tools.snapshot_health import build_health
+from tools.snapshot_health import build_health, collector_report
 from tools.sqlite_file import (
     check_foreign_keys,
     check_snapshot_integrity,
@@ -160,9 +160,27 @@ def _write_manifest(staged: Path, db: Connection, table: Table) -> None:
     snapshot = staged / SNAPSHOT_FILENAME
     compressed = staged / FULL_SNAPSHOT_FILENAME
     status_path = staged / "build-status.json"
-    status = json.loads(status_path.read_text(encoding="utf-8"))
-    health = build_health(status["builders"])
-    status["health"] = health
+    assembled = json.loads(status_path.read_text(encoding="utf-8"))
+    if (
+        assembled.get("generatedAt", metadata["generated_at"])
+        != metadata["generated_at"]
+    ):
+        raise ValueError("Build status belongs to another snapshot generation")
+    builders = assembled["builders"]
+    health = build_health(builders)
+    snapshot_sha256 = _sha256(snapshot)
+    status = {
+        "generatedAt": metadata["generated_at"],
+        "snapshotSha256": snapshot_sha256,
+        "health": health,
+        "retainedCurriculumSemesterJwIds": _semester_ids(
+            metadata, "curriculum_retained_semester_ids"
+        ),
+        "builders": {
+            name: {"lastSuccessfulAt": None, **row}
+            for name, row in collector_report(builders, metadata).items()
+        },
+    }
     status_path.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
     manifest = {
         "manifestVersion": 1,
@@ -178,7 +196,7 @@ def _write_manifest(staged: Path, db: Connection, table: Table) -> None:
             ),
         },
         "snapshot": {
-            "sha256": _sha256(snapshot),
+            "sha256": snapshot_sha256,
             "size": snapshot.stat().st_size,
         },
         "compressedSnapshot": {

@@ -1,9 +1,11 @@
 import json
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 from sqlalchemy.exc import IntegrityError
 
+from src.http import RequestSession
 from src.models.api.catalog_api_teach_course_substitutes import (
     CATALOG_COURSE_SUBSTITUTES as TABLE,
 )
@@ -12,6 +14,29 @@ from src.sqlite_store import SQLiteModelStore
 
 
 class CourseSubstitutionsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_transient_failures_are_retried_once(self):
+        store = SQLiteModelStore(":memory:")
+        self.addCleanup(store.close)
+        for failure, attempts in (
+            (httpx.ReadTimeout("upstream timeout"), 2),
+            (httpx.Response(403), 1),
+            (httpx.Response(200, json=[]), 1),
+        ):
+            with (
+                self.subTest(failure=failure),
+                patch("src.http.retry_delay", return_value=0),
+            ):
+                respond = Mock(return_value=failure)
+                if isinstance(failure, Exception):
+                    respond.side_effect = failure
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(respond)
+                ) as client:
+                    session = RequestSession(client=client, page=None)
+                    with self.assertRaises((httpx.HTTPError, ValueError)):
+                        await refresh_course_substitutions(session, store)
+                self.assertEqual(respond.call_count, attempts)
+
     async def test_group_order_replacement_and_rollback(self):
         store = SQLiteModelStore(":memory:")
         self.addCleanup(store.close)

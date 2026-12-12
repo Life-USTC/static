@@ -101,13 +101,24 @@ class BuildVerificationTest(unittest.TestCase):
     def test_failed_curriculum_source_skips_missing_contract_report(self) -> None:
         build_dir = self._build(("catalog_curriculum",))
         summary = build_dir / "summary.md"
+        status_path = build_dir / "build-status.json"
+        status = json.loads(status_path.read_text())
+        status["builders"]["jw"].update(
+            error="ReadTimeout", lastSuccessfulAt="2026-09-01T00:00:00+00:00"
+        )
+        status_path.write_text(json.dumps(status))
         verify_build(
             build_dir=build_dir,
-            status_path=build_dir / "build-status.json",
+            status_path=status_path,
             diagnostic_dir=build_dir / "missing-observed",
             summary_path=summary,
         )
         self.assertIn("Contract diagnostics are skipped", summary.read_text())
+        self.assertIn(
+            "| jw | failed (ReadTimeout) | 2026-09-01T00:00:00+00:00 |",
+            summary.read_text(),
+        )
+        self.assertIn("| young | failed | unknown |", summary.read_text())
 
     def test_split_build_validates_observed_report_only_when_requested(self) -> None:
         build_dir = self._build(CONTRACT_BUILDERS)

@@ -1,7 +1,7 @@
 # Life@USTC Static
 
 为 Life@USTC **server** 准备的上游科大数据快照仓库。不面向终端用户；成功构建后发布到
-GitHub Pages，由 server 的静态加载流程导入数据库。
+GitHub Pages，由 [Static Import Bridge](https://github.com/Life-USTC/static-import-bridge) 导入数据库。
 
 站点根：`https://static.life-ustc.tiankaima.dev/`
 
@@ -10,7 +10,8 @@ GitHub Pages，由 server 的静态加载流程导入数据库。
 | 产物 | 内容 |
 |------|------|
 | `life-ustc-static.sqlite.gz` | 完整本地 SQLite 压缩包，包含新增目录资料；增量构建优先恢复此文件 |
-| `snapshot-manifest.json` | 快照 schema、生成时间、原始/压缩 SHA-256 与大小、来源不可用范围及 `complete` / `degraded` 健康状态；server 先读取它避免重复下载 |
+| `snapshot-manifest.json` | 快照 schema、生成时间、原始/压缩 SHA-256 与大小、来源不可用范围及 `complete` / `degraded` 健康状态；Bridge 先读取它避免重复下载 |
+| `build-status.json` | 各采集器本次结果、最近一次成功时间及沿用旧课表的学期 |
 | `life-ustc-static.sqlite` | 兼容下载，包含规范化后的上游响应（课程 / 课表 / Blackboard 公开课程资料索引等） |
 | `life-ustc-static-guesses.sqlite` | 无法直接从上游键出的推断关系 |
 | `schemas/upstream/*.expected.schema.json` | 从 Pydantic 生成的上游契约 |
@@ -51,6 +52,13 @@ manifest 记录实际发布的压缩包及解压后的快照校验值。
 正式工作流的 `Collector completeness` 独立检查所有选中采集器的本次结果。
 失败时仍可发布带 `health: degraded` 的缓存快照，但工作流不会因此显示整体成功；
 完整验收要求各采集器均为 `ok`，且线上快照为 `health: complete`。
+
+读取 [采集状态](https://static.life-ustc.tiankaima.dev/build-status.json) 时，先核对
+`snapshotSha256` 和 `generatedAt` 是否与 manifest 的 `snapshot.sha256` 和 `generatedAt`
+一致，以免在发布切换期间混用两次构建的结果。`builders.<名称>.status` 表示本次采集是否成功。
+`lastSuccessfulAt` 是该采集器上一次完整成功的 UTC 时间。失败时沿用恢复的 SQLite 中的记录，
+无法确认时为 `null`。采集器可以按缓存策略跳过历史数据，部分学期也可能回退到上次发布的
+课程和课表组合，具体学期见 `retainedCurriculumSemesterJwIds`。
 
 ```sh
 go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"

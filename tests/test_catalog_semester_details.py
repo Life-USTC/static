@@ -103,6 +103,29 @@ class SectionRefreshTest(unittest.IsolatedAsyncioTestCase):
             api, self.store, semester_ids=terms or None
         )
 
+    async def test_profile_timeout_retries_only_the_failed_batch(self):
+        requests = []
+
+        async def respond(request):
+            requests.append(request.method)
+            if request.method == "GET":
+                return httpx.Response(200, json=await self.get(str(request.url)))
+            if requests.count("POST") == 1:
+                raise httpx.ReadTimeout("upstream timeout", request=request)
+            payload = await self.post(str(request.url), json.loads(request.content))
+            return httpx.Response(200, json=payload)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            session = RequestSession(client=client, page=None)
+            with patch("src.http.retry_delay", return_value=0):
+                await refresh_catalog_semester_details(
+                    session, self.store, semester_ids=[ACTIVE]
+                )
+        self.assertEqual(requests, ["GET", "GET", "POST", "POST"])
+        self.assertEqual(
+            self.db.execute(f"SELECT count(*) FROM {PROFILES}").fetchone(), (2,)
+        )
+
     def seed_curriculum(self, *, ok=True):
         with self.db:
             rows = self.db.execute(
