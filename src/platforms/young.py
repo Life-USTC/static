@@ -195,6 +195,7 @@ def _refresh_young_referenced_names(
                     source=YOUNG_NAMES_SOURCE,
                     method="GET",
                     url=source_url("young.tree"),
+                    fetched_at=observation.observed_at,
                     context={
                         "response_sha256": observation.response_sha256,
                         "observed_at": observation.observed_at,
@@ -271,6 +272,7 @@ def _store_young_event_payload(
     payload: dict[str, Any],
     list_type: str,
     page_size: int,
+    synced_at: str,
 ) -> int:
     if payload.get("success") is not True:
         raise ValueError(f"Young endpoint {endpoint} reported an unsuccessful result")
@@ -286,6 +288,7 @@ def _store_young_event_payload(
         method="GET",
         url=_young_api_url(endpoint, {"pageNo": 1, "pageSize": page_size}),
         context={"list_type": list_type, "page_size": page_size},
+        fetched_at=synced_at,
     )
     store.store_json_response(
         table_name=source,
@@ -523,7 +526,9 @@ def apply_young(store: SQLiteModelStore, result: YoungResult) -> None:
                 YOUNG_ENDED_ENDPOINT, {"pageNo": 1, "pageSize": YOUNG_PAGE_SIZE}
             )
         ).copy_merge_params({"itemName": TITLE_HISTORY_FILTER})
-        store_young_title_history(store, result.title_history, str(title_url))
+        store_young_title_history(
+            store, result.title_history, str(title_url), result.synced_at
+        )
         student_records.extend(result.title_history.records)
     references, references_complete = _young_referenced_ids(student_records)
     if result.series is not None and result.series.failed_count:
@@ -536,6 +541,7 @@ def apply_young(store: SQLiteModelStore, result: YoungResult) -> None:
         payload=result.active,
         list_type="active",
         page_size=YOUNG_PAGE_SIZE,
+        synced_at=result.synced_at,
     )
     store.delete_source_fetches(YOUNG_ENDED_SOURCE)
     ended_count = _store_young_event_payload(
@@ -545,6 +551,7 @@ def apply_young(store: SQLiteModelStore, result: YoungResult) -> None:
         payload=result.ended,
         list_type="ended",
         page_size=YOUNG_PAGE_SIZE,
+        synced_at=result.synced_at,
     )
     store.put_metadata(
         {

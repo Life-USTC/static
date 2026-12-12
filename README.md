@@ -75,6 +75,9 @@ go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-cor
 新闻与 RSS 抓取由独立的 [crawler](https://github.com/Life-USTC/crawler) 仓库维护；本仓库不再生成 RSS。
 
 Young 每次构建都会完整刷新进行中和已结束活动列表，并在分页不完整或上游请求失败时保留上一份可用快照。
+活动列表、系列场次和标题检索记录的 `upstream_fetches.fetched_at` 使用本批采集完成时间
+`young_events_synced_at`。单位名称使用部门树响应的观察时间。沿用的记录保留原时间，
+合并快照时不会把它们标记为新采集的数据。
 
 可选表 `young_referenced_organization_names` 只保存活动记录实际引用的 `organizer` / `sponsor` 源 ID
 及其对应的部门树名称，不发布父链、未引用单位、指导教师、创建者等附加字段。真实数组中的 ID 保持

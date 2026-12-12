@@ -8,14 +8,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
-from sqlalchemy import Column, ForeignKey, Integer, Text, insert, update
+from sqlalchemy import Column, ForeignKey, Integer, Text, insert
 
 from src.http import RequestSession
 from src.models.blackboard import ACCESS_PUBLIC, BlackboardResource
 from src.platforms.bb import BlackboardResult, CrawlResult, apply_blackboard
 from src.platforms.catalog.semesters import refresh_catalog_curriculum
 from src.platforms.jw import refresh_jw
-from src.platforms.young import YoungResult, apply_young
+from src.platforms.young import (
+    YOUNG_ACTIVE_SOURCE,
+    YOUNG_ENDED_SOURCE,
+    YoungResult,
+    apply_young,
+)
 from src.sqlite_store import (
     GUESSES_FILENAME,
     SNAPSHOT_FILENAME,
@@ -42,7 +47,7 @@ BLACKBOARD_URL = BLACKBOARD_ORIGIN + "/resource.pdf"
 JW_PRECISION_SOURCE = "jw_copy_precision"
 
 
-def _young_result(name: str) -> YoungResult:
+def _young_result(name: str, synced_at: str = NOW) -> YoungResult:
     return YoungResult(
         active={
             "success": True,
@@ -51,7 +56,7 @@ def _young_result(name: str) -> YoungResult:
         ended={"success": True, "result": {"total": 0, "records": []}},
         names=None,
         names_fetch_failed=False,
-        synced_at=NOW,
+        synced_at=synced_at,
     )
 
 
@@ -94,10 +99,7 @@ def _store_jw_precision_sample(
         source=JW_PRECISION_SOURCE,
         method="GET",
         url=f"https://example.test/precision/{row_id}",
-    )
-    fetches = store.table("upstream_fetches")
-    store.session.execute(
-        update(fetches).where(fetches.c.id == receipt).values(fetched_at=fetched_at)
+        fetched_at=fetched_at,
     )
     values = {"id": row_id, "fetch_id": receipt, "value": value}
     store.session.execute(
@@ -175,7 +177,9 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
         young.mkdir()
         blackboard.mkdir()
         if "young" not in failed:
-            write_result(young, "young", _young_result("fresh event"))
+            write_result(
+                young, "young", _young_result("fresh event", LATER if previous else NOW)
+            )
         if "blackboard" not in failed:
             write_result(blackboard, "blackboard", _blackboard_result('"fresh"'))
 
@@ -193,7 +197,9 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(upstream.schedule_posts, [[LESSON_ID]])
         return parts
 
-    def _assert_optional_rows(self, build: Path, *, event: str, etag: str) -> None:
+    def _assert_optional_rows(
+        self, build: Path, *, event: str, etag: str, young_synced_at: str = NOW
+    ) -> None:
         with closing(sqlite3.connect(build / SNAPSHOT_FILENAME)) as db:
             self.assertEqual(
                 db.execute(
@@ -201,6 +207,17 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
                     "FROM young_mobile_item_enrolment_list_result_records"
                 ).fetchall(),
                 [(event,)],
+            )
+            self.assertCountEqual(
+                db.execute(
+                    "SELECT source, fetched_at FROM upstream_fetches "
+                    "WHERE source IN (?, ?)",
+                    (YOUNG_ACTIVE_SOURCE, YOUNG_ENDED_SOURCE),
+                ).fetchall(),
+                [
+                    (YOUNG_ACTIVE_SOURCE, young_synced_at),
+                    (YOUNG_ENDED_SOURCE, young_synced_at),
+                ],
             )
             self.assertEqual(
                 db.execute("SELECT etag FROM blackboard_resources").fetchall(),
@@ -329,6 +346,9 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["health"], "complete")
         self.assertEqual(
             status["builders"]["young"], {"status": "ok", "lastSuccessfulAt": LATER}
+        )
+        self._assert_optional_rows(
+            recovered, event="fresh event", etag='"fresh"', young_synced_at=LATER
         )
 
     async def test_collector_cannot_replace_another_platforms_status(self):

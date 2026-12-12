@@ -38,7 +38,7 @@ def is_student_ended_record(row: dict) -> bool:
 
 
 def store_young_title_history(
-    store: SQLiteModelStore, result: YoungTitleHistory, url: str
+    store: SQLiteModelStore, result: YoungTitleHistory, url: str, synced_at: str
 ) -> None:
     table = store.register_table(
         TITLE_HISTORY_SOURCE,
@@ -47,7 +47,9 @@ def store_young_title_history(
         Column("fetch_id", Integer, ForeignKey("upstream_fetches.id"), nullable=False),
     )
     store.delete_source_fetches(TITLE_HISTORY_SOURCE)
-    fetch = store.record_fetch(source=TITLE_HISTORY_SOURCE, method="GET", url=url)
+    fetch = store.record_fetch(
+        source=TITLE_HISTORY_SOURCE, method="GET", url=url, fetched_at=synced_at
+    )
     if result.records:
         store.session.execute(
             table.insert(),

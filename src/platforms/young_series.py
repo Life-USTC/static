@@ -239,6 +239,7 @@ def apply_young_series(
             method="GET",
             url=_series_url(api_base, parent_id),
             context={"parent_id": parent_id},
+            fetched_at=synced_at,
         )
         if rows:
             store.session.execute(

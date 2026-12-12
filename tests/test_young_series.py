@@ -77,6 +77,16 @@ class YoungSeriesTest(unittest.TestCase):
                     table = store.table(SERIES_SOURCE)
                     [(payload,)] = store.session.execute(select(table.c.payload_json))
                     self.assertEqual(json.loads(payload)["id"], "session-two")
+                    fetches = store.table("upstream_fetches")
+                    self.assertCountEqual(
+                        store.session.execute(
+                            select(fetches.c.context, fetches.c.fetched_at)
+                        ).all(),
+                        [
+                            ("parent_id=one", "2026-12-06T00:00:00+00:00"),
+                            ("parent_id=two", "2026-12-05T00:00:00+00:00"),
+                        ],
+                    )
             finally:
                 store.close()
 

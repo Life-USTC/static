@@ -68,14 +68,25 @@ class YoungTitleHistoryTest(IsolatedAsyncioTestCase):
                     store,
                     YoungTitleHistory(matched_count=5, records=[data]),
                     "https://young.ustc.edu.cn/mobile/item/endList?itemName=%25",
+                    "2026-12-05T00:00:00+00:00",
                 )
                 table = store.table(TITLE_HISTORY_SOURCE)
                 self.assertEqual(store.session.scalar(select(table.c.young_id)), "old")
+                fetches = store.table("upstream_fetches")
+                self.assertEqual(
+                    store.session.scalar(select(fetches.c.fetched_at)),
+                    "2026-12-05T00:00:00+00:00",
+                )
                 store_young_title_history(
                     store,
                     YoungTitleHistory(matched_count=1, records=[]),
                     "https://young.ustc.edu.cn/mobile/item/endList?itemName=%25",
+                    "2026-12-06T00:00:00+00:00",
                 )
                 self.assertIsNone(store.session.scalar(select(table.c.young_id)))
+                self.assertEqual(
+                    store.session.scalar(select(fetches.c.fetched_at)),
+                    "2026-12-06T00:00:00+00:00",
+                )
         finally:
             store.close()
