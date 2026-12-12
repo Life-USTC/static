@@ -17,7 +17,7 @@ from src.platforms.bb import CONTENTS_SOURCE, PAGES_SOURCE, RESOURCES_SOURCE
 from src.platforms.jw import COURSES, LESSONS
 from src.platforms.young import YOUNG_ACTIVE_SOURCE, YOUNG_ENDED_SOURCE
 from src.upstream_contracts import JW_SCHEDULES
-from tools.snapshot_health import build_health
+from tools.snapshot_health import BUILDER_NAMES, build_health
 from tools.sqlite_file import snapshot_connection
 
 EXPECTED_SCHEMA_COUNT = 11
@@ -41,7 +41,6 @@ CATALOG_OUTPUTS = {
     ),
 }
 CONTRACT_BUILDERS = ("catalog_curriculum", "jw")
-BUILDER_NAMES = (*CONTRACT_BUILDERS, *CATALOG_OUTPUTS, "young", "blackboard")
 SOURCE_TABLES = {
     "jw": (COURSES, LESSONS, JW_SCHEDULES),
     "young": (YOUNG_ACTIVE_SOURCE, YOUNG_ENDED_SOURCE),
@@ -100,10 +99,17 @@ def _write_status_summary(
     lines = [
         "## Static build status\n\n",
         f"Overall health: **{build_health(builders)}**\n\n",
-        "| Builder | Status |\n",
-        "|---|---|\n",
+        "| Builder | Status | Last success (UTC) |\n",
+        "|---|---|---|\n",
     ]
-    lines.extend(f"| {name} | {builders[name]['status']} |\n" for name in BUILDER_NAMES)
+    for name in BUILDER_NAMES:
+        row = builders[name]
+        status = row["status"]
+        if error := row.get("error"):
+            status += f" ({error})"
+        lines.append(
+            f"| {name} | {status} | {row.get('lastSuccessfulAt', 'unknown')} |\n"
+        )
     if contracts_skipped:
         lines.extend(
             [

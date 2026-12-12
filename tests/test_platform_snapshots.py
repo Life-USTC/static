@@ -106,12 +106,16 @@ def _store_jw_precision_sample(
     return receipt
 
 
-def _write_status(build: Path, platform: str, *, failed: bool) -> None:
+def _write_status(build: Path, platform: str, *, failed: bool, observed: str) -> None:
     (build / "build-status.json").write_text(
         json.dumps(
             {
                 "builders": {
-                    name: {"status": "failed" if failed else "ok"}
+                    name: (
+                        {"status": "failed", "error": "ReadTimeout"}
+                        if failed
+                        else {"status": "ok", "lastSuccessfulAt": observed}
+                    )
                     for name in PLATFORM_BUILDERS[platform]
                 }
             }
@@ -179,7 +183,12 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
         for platform, build in zip(
             PLATFORMS, (catalog, jw, young, blackboard), strict=True
         ):
-            _write_status(build, platform, failed=platform in failed)
+            _write_status(
+                build,
+                platform,
+                failed=platform in failed,
+                observed=LATER if previous else NOW,
+            )
             extract(build, parts / f"static-{platform}", platform)
         self.assertEqual(upstream.schedule_posts, [[LESSON_ID]])
         return parts
@@ -289,6 +298,47 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["health"], "degraded")
         for platform in ("young", "blackboard"):
             self.assertEqual(status["builders"][platform]["status"], "failed")
+            self.assertNotIn("lastSuccessfulAt", status["builders"][platform])
+
+    async def test_failed_refresh_uses_last_success_from_the_restored_snapshot(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        previous = root / "previous"
+        merge(await self._prepare_parts(root / "first"), previous)
+        parts = await self._prepare_parts(
+            root / "second", previous=previous / SNAPSHOT_FILENAME, failed={"young"}
+        )
+        current = root / "current"
+        merge(parts, current)
+        status = json.loads((current / "build-status.json").read_text())
+        self.assertEqual(status["health"], "degraded")
+        self.assertEqual(
+            status["builders"]["young"],
+            {"status": "failed", "error": "ReadTimeout", "lastSuccessfulAt": NOW},
+        )
+        self.assertEqual(status["builders"]["blackboard"]["lastSuccessfulAt"], LATER)
+        self._assert_optional_rows(current, event="fresh event", etag='"fresh"')
+
+        recovered = root / "recovered"
+        merge(
+            await self._prepare_parts(
+                root / "third", previous=current / SNAPSHOT_FILENAME
+            ),
+            recovered,
+        )
+        status = json.loads((recovered / "build-status.json").read_text())
+        self.assertEqual(status["health"], "complete")
+        self.assertEqual(
+            status["builders"]["young"], {"status": "ok", "lastSuccessfulAt": LATER}
+        )
+
+    async def test_collector_cannot_replace_another_platforms_status(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        parts = await self._prepare_parts(root)
+        status = parts / "static-young" / "build-status.json"
+        status.write_text(json.dumps({"builders": {"jw": {"status": "ok"}}}))
+        with self.assertRaisesRegex(ValueError, "Unexpected young collector set"):
+            merge(parts, root / "merged")
+        self.assertFalse((root / "merged").exists())
 
     async def test_corrupt_result_does_not_publish_partial_output(self):
         root = Path(self.enterContext(TemporaryDirectory()))

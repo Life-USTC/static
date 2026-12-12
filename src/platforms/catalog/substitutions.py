@@ -17,7 +17,7 @@ async def refresh_course_substitutions(
         "catalog.substitutions",
         include_url=True,
         timeout=60_000,
-        transient_retries=0,
+        transient_retries=1,
     )
     response = CourseSubstitutesResponse.model_validate(payload)
     if len({group.id for group in response.root}) != len(response.root):

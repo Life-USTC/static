@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,7 +29,10 @@ class BuilderIsolationTest(unittest.IsolatedAsyncioTestCase):
                 nonlocal later_builder_ran
                 later_builder_ran = True
 
-            with patch.dict(os.environ, {"GITHUB_ACTIONS": ""}):
+            with (
+                patch.dict(os.environ, {"GITHUB_ACTIONS": ""}),
+                self.assertLogs(level="ERROR") as logs,
+            ):
                 results = await _run_builders(
                     [
                         ("catalog", failing_builder),
@@ -41,7 +45,15 @@ class BuilderIsolationTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(later_builder_ran)
             self.assertEqual(results["catalog"]["status"], "failed")
+            self.assertNotIn("lastSuccessfulAt", results["catalog"])
+            self.assertNotIn("upstream unavailable", "".join(logs.output))
+            self.assertNotIn("upstream unavailable", status_path.read_text())
             self.assertEqual(results["young"]["status"], "ok")
+            observed = datetime.fromisoformat(results["young"]["lastSuccessfulAt"])
+            self.assertIsNotNone(observed.tzinfo)
+            self.assertLessEqual(
+                observed, datetime.fromisoformat(status["generated_at"])
+            )
             self.assertEqual(status["builders"], results)
 
     async def test_catalog_collectors_start_anonymous_even_with_credentials(self):

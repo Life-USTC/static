@@ -63,12 +63,15 @@ async def _run_builders(
         try:
             await builder()
         except Exception as error:
-            logging.exception("%s builder failed", name)
+            logging.error("%s builder failed (%s)", name, type(error).__name__)
             if grouped:
                 print(f"::error title={name} builder failed::{type(error).__name__}")
             results[name] = {"status": "failed", "error": type(error).__name__}
         else:
-            results[name] = {"status": "ok"}
+            results[name] = {
+                "status": "ok",
+                "lastSuccessfulAt": datetime.now(UTC).isoformat(),
+            }
         finally:
             logging.info("%s finished in %.1fs", name, time.monotonic() - started)
             if grouped:

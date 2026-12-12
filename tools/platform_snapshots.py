@@ -49,11 +49,16 @@ from src.sqlite_store import (
     SQLiteNumeric,
 )
 from src.upstream_contracts import CATALOG_LESSONS, JW_SCHEDULES
-from tools.snapshot_health import build_health
+from tools.snapshot_health import (
+    LAST_SUCCESS_PREFIX,
+    PLATFORM_BUILDERS,
+    build_health,
+    collector_report,
+)
 from tools.sqlite_file import check_foreign_keys, snapshot_connection, vacuum_snapshot
 from tools.upstream_schemas import export_upstream_schemas
 
-PLATFORMS = ("catalog", "jw", "young", "blackboard")
+PLATFORMS = tuple(PLATFORM_BUILDERS)
 PREVIOUS_RUN = "previous-run-id"
 RESULTS = {"young": YoungResult, "blackboard": BlackboardResult}
 REQUIRED_TABLES = {
@@ -464,8 +469,11 @@ def finalize_snapshot(
 
 def _assemble(sections: dict[str, Path], build: Path, previous: Path | None) -> None:
     builders = {}
-    for part in sections.values():
-        builders.update(_read_status(part))
+    for platform, part in sections.items():
+        rows = _read_status(part)
+        if rows.keys() != set(PLATFORM_BUILDERS[platform]):
+            raise ValueError(f"Unexpected {platform} collector set")
+        builders.update(rows)
 
     target = build / SNAPSHOT_FILENAME
     catalog = sections["catalog"] / SNAPSHOT_FILENAME
@@ -488,17 +496,33 @@ def _assemble(sections: dict[str, Path], build: Path, previous: Path | None) -> 
             if any(not store.has_table(table) for table in tables):
                 raise ValueError(f"Missing collected or cached {platform} data")
         finalize_snapshot(store, guesses, builders, previous)
+        metadata = read_metadata(
+            store,
+            "generated_at",
+            LAST_SUCCESS_PREFIX,
+            "curriculum_unavailable_semester_ids",
+            "curriculum_retained_semester_ids",
+        )
+        builders = collector_report(builders, metadata)
+        store.put_metadata(
+            {
+                LAST_SUCCESS_PREFIX + name: row.get("lastSuccessfulAt", "")
+                for name, row in builders.items()
+            }
+        )
         _write_blackboard_cache(store, build)
-        if builders["jw"]["status"] == "ok" and not any(
-            read_metadata(
-                store,
-                "curriculum_unavailable_semester_ids",
-                "curriculum_retained_semester_ids",
-            ).values()
+        if (
+            builders["jw"]["status"] == "ok"
+            and not metadata.get("curriculum_unavailable_semester_ids")
+            and not metadata.get("curriculum_retained_semester_ids")
         ):
             (build / JW_CACHE_READY).touch()
     export_upstream_schemas(build / "schemas" / "upstream")
-    status = {"builders": builders, "health": build_health(builders)}
+    status = {
+        "generatedAt": metadata["generated_at"],
+        "builders": builders,
+        "health": build_health(builders),
+    }
     (build / "build-status.json").write_text(
         json.dumps(status, indent=2) + "\n", encoding="utf-8"
     )

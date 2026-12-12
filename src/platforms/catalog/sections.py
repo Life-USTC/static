@@ -36,7 +36,9 @@ ACTIVE_REFRESH_AGE = timedelta(hours=12)
 RECENT_TERM_REFRESH_AGE = timedelta(days=7)
 RECENT_TERM_WINDOW = timedelta(days=120)
 SETTLED_TERM_REFRESH_AGE = timedelta(days=30)
-OPTIONS = {"timeout": 60_000, "transient_retries": 0}
+# Both the index and the profile POST are read-only. Retry a transient failure
+# once without replaying the whole semester or retrying invalid source data.
+OPTIONS = {"timeout": 60_000, "transient_retries": 1}
 HISTORIC_NOT_FOUND = {404, 410}
 TIME_ZONE = ZoneInfo("Asia/Shanghai")
 LOGGER = logging.getLogger(__name__)
@@ -521,7 +523,7 @@ async def refresh_catalog_semester_details(
             LOGGER.warning(
                 "Public semester %s refresh failed; last committed snapshot kept: %s",
                 term.id,
-                error,
+                type(error).__name__,
             )
         failures.append(term.id)
     if failures:

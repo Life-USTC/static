@@ -76,6 +76,67 @@ class PagesSnapshotTest(unittest.TestCase):
             )
         )
 
+    def test_stale_build_status_cannot_be_attached_to_a_new_generation(self):
+        path = self.build / "build-status.json"
+        status = json.loads(path.read_text())
+        status["generatedAt"] = "2026-11-25T00:00:00+00:00"
+        path.write_text(json.dumps(status))
+        with self.assertRaisesRegex(ValueError, "another snapshot generation"):
+            stage(self.build, self.pages, publish=True)
+        self.assertFalse(self.pages.exists())
+
+    def test_degraded_publication_reports_cache_age_without_exposing_diagnostics(self):
+        with closing(sqlite3.connect(self.raw)) as db, db:
+            db.executemany(
+                "INSERT INTO metadata VALUES (?, ?)",
+                [
+                    ("curriculum_retained_semester_ids", "461"),
+                    (
+                        "collector_last_success_section_catalog",
+                        "2026-09-01T08:00:00+08:00",
+                    ),
+                    ("collector_last_success_jw", "2026-11-27T00:00:00Z"),
+                    ("collector_last_success_young", "not a timestamp"),
+                ],
+            )
+        path = self.build / "build-status.json"
+        status = json.loads(path.read_text())
+        builders = status["builders"]
+        builders.pop("jw")
+        builders["young"] = {"status": "failed", "error": "invalid: private URL"}
+        builders["section_catalog"] = {
+            "status": "failed",
+            "error": "ReadTimeout",
+            "lastSuccessfulAt": "2026-11-25T00:00:00Z",
+            "detail": "private URL",
+        }
+        builders["blackboard"]["lastSuccessfulAt"] = "2026-11-21T00:00:00"
+        status["extra"] = "private URL"
+        path.write_text(json.dumps(status))
+        stage(self.build, self.pages, publish=True)
+        published = (self.pages / "build-status.json").read_text()
+        self.assertNotIn("private", published)
+        report = json.loads(published)
+        manifest = json.loads((self.pages / MANIFEST_FILENAME).read_text())
+        self.assertEqual(report["health"], "degraded")
+        self.assertEqual(report["health"], manifest["health"])
+        self.assertEqual(report["retainedCurriculumSemesterJwIds"], [461])
+        self.assertNotIn(
+            "retainedCurriculumSemesterJwIds", manifest["sourceAvailability"]
+        )
+        rows = report["builders"]
+        self.assertEqual(
+            rows["section_catalog"],
+            {
+                "status": "failed",
+                "error": "ReadTimeout",
+                "lastSuccessfulAt": "2026-09-01T00:00:00+00:00",
+            },
+        )
+        self.assertEqual(rows["jw"], {"status": "failed", "lastSuccessfulAt": None})
+        for name in ("young", "blackboard"):
+            self.assertIsNone(rows[name]["lastSuccessfulAt"])
+
     def test_package_and_restore_current_and_legacy_formats(self):
         root, build, pages, raw = self.root, self.build, self.pages, self.raw
         restored, legacy = root / "restored", root / "legacy"
@@ -109,10 +170,11 @@ class PagesSnapshotTest(unittest.TestCase):
                 "size": len(packed),
             },
         )
-        self.assertEqual(
-            json.loads((pages / "build-status.json").read_text())["health"],
-            "complete",
-        )
+        status = json.loads((pages / "build-status.json").read_text())
+        self.assertEqual(status["health"], "complete")
+        self.assertEqual(status["snapshotSha256"], manifest["snapshot"]["sha256"])
+        self.assertEqual(status["generatedAt"], manifest["generatedAt"])
+        self.assertIsNone(status["builders"]["jw"]["lastSuccessfulAt"])
         second = root / "second"
         stage(build, second, publish=True)
         self.assertEqual((second / FULL_SNAPSHOT_FILENAME).read_bytes(), packed)
