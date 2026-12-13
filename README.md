@@ -60,6 +60,24 @@ manifest 记录实际发布的压缩包及解压后的快照校验值。
 无法确认时为 `null`。采集器可以按缓存策略跳过历史数据，部分学期也可能回退到上次发布的
 课程和课表组合，具体学期见 `retainedCurriculumSemesterJwIds`。
 
+在仓库根目录检查线上发布的新鲜度，只读取两份公开 JSON，不下载 SQLite 或触发采集。
+第二条命令额外要求快照和每个采集器的成功时间距现在都不超过 24 小时。
+
+```sh
+python3 -m tools.snapshot_health --published
+python3 -m tools.snapshot_health --published --max-age-hours 24
+```
+
+工具先核对两份文件记录的快照 SHA-256、生成时间和健康状态。若发布切换期间不一致，稍后重试。
+表中第一行是快照生成时间，其余行是各采集器最近一次成功时间，均以 UTC 显示。
+`failed` 行可同时显示上次成功时间。缺失或晚于本次快照的时间标为 `unknown`。
+
+- 退出码 0 表示本次发布完整，来源可用，所有时间均可确认且符合指定的时限。
+  `--max-age-hours` 只接受正整数，省略时仍检查时间是否可确认，但不限制数据的年龄。
+  沿用历史课程组合的学期数单独显示。
+- 退出码 1 表示读取失败、文件不一致、采集降级、来源不可用、时间未知或超过时限。
+- 退出码 2 表示参数错误。`--platform` 用于本地采集结果检查。
+
 ```sh
 go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"
 ```
