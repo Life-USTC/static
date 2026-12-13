@@ -44,6 +44,18 @@ manifest 记录实际发布的压缩包及解压后的快照校验值。
 python3 -m unittest discover -s tests -p test_feed_catalog.py
 ```
 
+需要确认线上订阅源是否恢复时，在仓库根目录手动运行以下检查。
+
+```sh
+uv run --frozen python -m tests.check_published_feeds
+```
+
+线上目录与本地文件逐字节一致时，检查才会逐个读取目录中的地址。每个来源只请求一次，
+不跟随重定向，不打开文章页，最多读取 2 MiB。输出按来源标识列出 HTTP 状态或失败原因，
+并统计 RSS 或 Atom 中有标题和 HTTP(S) 链接的文章数，同一来源的重复链接只计一次。
+目录不一致、请求失败或任一来源没有可用文章时，命令返回非零退出码。
+该检查不判断文章是否最新或频道是否对应，换源前仍需人工核对。
+
 ## 数据从哪来
 
 采集任务通过锁定版本的 Go 助手使用 Client Core 的 Passport、Catalog、JW、Young 和 Blackboard
