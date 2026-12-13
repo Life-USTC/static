@@ -27,6 +27,23 @@ manifest 记录实际发布的压缩包及解压后的快照校验值。
 
 更新源图时需同步检查房间编号、边界坐标和图片尺寸。
 
+## 维护订阅源
+
+[订阅源目录](static/feed_source.json) 随站点发布，客户端按目录中的 URL 读取文章。
+[应用通知](https://github.com/Life-USTC/rss) 和各校内订阅源独立更新。
+[crawler](https://github.com/Life-USTC/crawler) 可从 RSS 发现公开页面，供新闻归档使用。
+快照采集成功并不保证这些订阅源可用。
+
+每个来源都需要唯一的 `id`、HTTP 或 HTTPS 地址和中文名 `locales.zh`。iOS 按 URL
+保存来源，按中文名保存用户的显示偏好。请保持已有标识和名称稳定。换地址前，逐个核对
+频道与文章链接，检查已有缓存和用户偏好能否沿用。上游暂时不可用时保留原条目。
+
+在仓库根目录运行离线检查，验证目录格式和唯一性。此命令只读取本地文件。
+
+```sh
+python3 -m unittest discover -s tests -p test_feed_catalog.py
+```
+
 ## 数据从哪来
 
 采集任务通过锁定版本的 Go 助手使用 Client Core 的 Passport、Catalog、JW、Young 和 Blackboard
@@ -89,8 +106,6 @@ go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-cor
 - **young** — `young.ustc.edu.cn` 智慧团学活动 → 写入同一快照库
 - **blackboard** — `www.bb.ustc.edu.cn` 匿名访客会话可见的课程作业 / 实验 / 参考资料
   → 写入同一快照库的 `blackboard_pages` 与 `blackboard_resources`
-
-新闻与 RSS 抓取由独立的 [crawler](https://github.com/Life-USTC/crawler) 仓库维护；本仓库不再生成 RSS。
 
 Young 每次构建都会完整刷新进行中和已结束活动列表，并在分页不完整或上游请求失败时保留上一份可用快照。
 活动列表、系列场次和标题检索记录的 `upstream_fetches.fetched_at` 使用本批采集完成时间
