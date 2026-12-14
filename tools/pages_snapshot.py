@@ -34,6 +34,7 @@ from tools.sqlite_file import (
 
 FULL_SNAPSHOT_FILENAME = SNAPSHOT_FILENAME + ".gz"
 MANIFEST_FILENAME = "snapshot-manifest.json"
+MANIFEST_MAX_BYTES = 64 * 1024
 PAGES_MAX_BYTES = 1_000_000_000
 CATALOG = re.compile(
     r"catalog_teach_(?:course_(?:infos|search|substitute_pool_list|groups?|module_info)"
@@ -107,12 +108,89 @@ def compact(db: Connection) -> None:
     vacuum_snapshot(db)
 
 
-def copy_snapshot(source: Path, snapshot: Path, publish: bool) -> None:
+def _artifact_identity(entry: object) -> tuple[int, str]:
+    if isinstance(entry, dict):
+        size, digest = entry.get("size"), entry.get("sha256")
+        if (
+            type(size) is int
+            and size > 0
+            and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            return size, digest
+    raise ValueError("Invalid snapshot artifact identity")
+
+
+def _restore_verified_snapshot(
+    manifest_path: Path, archive: Path, snapshot: Path
+) -> dict[str, str]:
+    with manifest_path.open("rb") as report:
+        body = report.read(MANIFEST_MAX_BYTES + 1)
+    if len(body) > MANIFEST_MAX_BYTES:
+        raise ValueError("Snapshot manifest is too large")
+    manifest = json.loads(body)
+    if (
+        not isinstance(manifest, dict)
+        or type(manifest.get("manifestVersion")) is not int
+        or manifest["manifestVersion"] != 1
+    ):
+        raise ValueError("Unsupported snapshot manifest")
+    generation, schema = (
+        manifest.get("generatedAt"),
+        manifest.get("snapshotSchemaVersion"),
+    )
+    if (
+        not isinstance(generation, str)
+        or not generation
+        or not isinstance(schema, str)
+        or not schema
+    ):
+        raise ValueError("Invalid snapshot manifest metadata")
+    compressed = manifest.get("compressedSnapshot")
+    if (
+        not isinstance(compressed, dict)
+        or compressed.get("url") != FULL_SNAPSHOT_FILENAME
+    ):
+        raise ValueError("Unexpected snapshot archive name")
+    compressed_size, compressed_digest = _artifact_identity(compressed)
+    raw_size, raw_digest = _artifact_identity(manifest.get("snapshot"))
+
+    if not archive.is_file():
+        raise ValueError("Snapshot manifest requires the complete gzip archive")
+    digest = hashlib.sha256()
+    expanded = 0
+    with archive.open("rb") as packed:
+        if os.fstat(packed.fileno()).st_size != compressed_size:
+            raise ValueError("Snapshot archive size differs from manifest")
+        if hashlib.file_digest(packed, "sha256").hexdigest() != compressed_digest:
+            raise ValueError("Snapshot archive checksum differs from manifest")
+        packed.seek(0)
+        with gzip.GzipFile(fileobj=packed) as reader, snapshot.open("wb") as output:
+            # Read at most one byte beyond the declared size, including at EOF.
+            while chunk := reader.read(min(1024 * 1024, raw_size + 1 - expanded)):
+                expanded += len(chunk)
+                if expanded > raw_size:
+                    raise ValueError("Expanded SQLite size differs from manifest")
+                digest.update(chunk)
+                output.write(chunk)
+    if expanded != raw_size:
+        raise ValueError("Expanded SQLite size differs from manifest")
+    if digest.hexdigest() != raw_digest:
+        raise ValueError("Expanded SQLite checksum differs from manifest")
+    return {"generated_at": generation, "schema_version": schema}
+
+
+def copy_snapshot(source: Path, snapshot: Path, publish: bool) -> dict[str, str] | None:
     archive = source / FULL_SNAPSHOT_FILENAME
-    if not publish and archive.exists():
-        with gzip.open(archive, "rb") as packed, snapshot.open("wb") as output:
-            shutil.copyfileobj(packed, output)
-        return
+    if not publish:
+        manifest = source / MANIFEST_FILENAME
+        if manifest.exists():
+            return _restore_verified_snapshot(manifest, archive, snapshot)
+        # Some older Pages builds shipped gzip before manifests were introduced.
+        if archive.exists():
+            with gzip.open(archive, "rb") as packed, snapshot.open("wb") as output:
+                shutil.copyfileobj(packed, output)
+            return None
     raw = source / SNAPSHOT_FILENAME
     # Pin the rollback-journal database while copying its exact bytes.
     with snapshot_connection(raw, read_only=True) as db:
@@ -125,6 +203,7 @@ def copy_snapshot(source: Path, snapshot: Path, publish: bool) -> None:
         ):
             raise ValueError("Close SQLite writers before packaging")
         shutil.copyfile(raw, snapshot)
+    return None
 
 
 def _sha256(path: Path) -> str:
@@ -227,7 +306,7 @@ def stage(source: Path, target: Path, *, publish: bool) -> None:
             ignore.extend(DIAGNOSTICS)
         shutil.copytree(source, staged, ignore=shutil.ignore_patterns(*ignore))
         snapshot = staged / SNAPSHOT_FILENAME
-        copy_snapshot(source, snapshot, publish)
+        expected_metadata = copy_snapshot(source, snapshot, publish)
         with snapshot_connection(snapshot, read_only=True) as db:
             check_snapshot_integrity(db)
             schema = MetaData()
@@ -238,6 +317,16 @@ def stage(source: Path, target: Path, *, publish: bool) -> None:
                 .select_from(metadata.join(fetches, true()))
                 .limit(1)
             ).first()
+            if expected_metadata is not None:
+                restored_metadata = dict(
+                    db.execute(
+                        select(metadata.c.key, metadata.c.value).where(
+                            metadata.c.key.in_(expected_metadata)
+                        )
+                    ).all()
+                )
+                if restored_metadata != expected_metadata:
+                    raise ValueError("Restored SQLite metadata differs from manifest")
             if publish:
                 _compress_snapshot(snapshot, staged / FULL_SNAPSHOT_FILENAME)
                 _write_manifest(staged, db, metadata)

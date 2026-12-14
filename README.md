@@ -20,6 +20,9 @@ GitHub Pages，由 [Static Import Bridge](https://github.com/Life-USTC/static-im
 
 构建环境可用 `pigz` 时，完整 SQLite 快照最多用四个线程压缩。其他环境使用 Python gzip。
 manifest 记录实际发布的压缩包及解压后的快照校验值。
+从发布产物恢复采集缓存时，含 manifest 的产物必须提供完整压缩包。恢复会校验压缩前后的
+大小和 SHA-256，并核对 SQLite 的生成时间及 schema 版本。校验失败时可尝试上一份成功产物。
+发布 manifest 之前的产物仍沿用旧格式恢复。
 
 房间高亮覆盖 `building_img_rules.json` 引用的 40 张楼层图中明确标注房号的 246 个房间；未标注房号的
 空间不推测编号，查询时仍返回楼层概览。房间边界保存在 `static/room_map_annotations.json`，

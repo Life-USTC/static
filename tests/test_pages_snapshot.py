@@ -218,10 +218,82 @@ class PagesSnapshotTest(unittest.TestCase):
         for source, target in ((pages, restored), (build, legacy)):
             stage(source, target, publish=False)
             self.assertEqual((target / SNAPSHOT_FILENAME).read_bytes(), original)
-        archive.write_bytes(packed[:-4])
+        # Give the truncated gzip valid compressed bytes and size receipts so
+        # SQLite is still protected by the gzip reader's end-of-stream check.
+        truncated = packed[:-4]
+        archive.write_bytes(truncated)
+        manifest["compressedSnapshot"].update(
+            size=len(truncated), sha256=hashlib.sha256(truncated).hexdigest()
+        )
+        (pages / MANIFEST_FILENAME).write_text(json.dumps(manifest))
         with self.assertRaises(EOFError):
             stage(pages, restored, publish=False)
         self.assertEqual((restored / SNAPSHOT_FILENAME).read_bytes(), original)
+
+    def test_restores_historical_gzip_without_a_manifest(self) -> None:
+        original = self.raw.read_bytes()
+        historical = self.root / "historical"
+        historical.mkdir()
+        (historical / FULL_SNAPSHOT_FILENAME).write_bytes(gzip.compress(original))
+        restored = self.root / "restored"
+        stage(historical, restored, publish=False)
+        self.assertEqual((restored / SNAPSHOT_FILENAME).read_bytes(), original)
+
+    def test_rejects_a_modern_publication_missing_its_complete_archive(self) -> None:
+        stage(self.build, self.pages, publish=True)
+        (self.pages / FULL_SNAPSHOT_FILENAME).unlink()
+        restored = self.root / "restored"
+        with self.assertRaisesRegex(ValueError, "requires the complete gzip archive"):
+            stage(self.pages, restored, publish=False)
+        self.assertFalse(restored.exists())
+
+    def test_rejects_valid_gzip_from_another_generation(self) -> None:
+        stage(self.build, self.pages, publish=True)
+        with closing(sqlite3.connect(self.raw)) as db, db:
+            db.execute(
+                "UPDATE metadata SET value=? WHERE key='generated_at'",
+                ("2026-11-26T00:00:01+00:00",),
+            )
+        archive = self.pages / FULL_SNAPSHOT_FILENAME
+        packed = gzip.compress(self.raw.read_bytes())
+        archive.write_bytes(packed)
+        manifest_path = self.pages / MANIFEST_FILENAME
+        manifest = json.loads(manifest_path.read_text())
+        manifest["compressedSnapshot"].update(
+            size=len(packed), sha256=hashlib.sha256(packed).hexdigest()
+        )
+        manifest_path.write_text(json.dumps(manifest))
+        restored = self.root / "restored"
+        with self.assertRaisesRegex(ValueError, "Expanded SQLite checksum differs"):
+            stage(self.pages, restored, publish=False)
+        self.assertFalse(restored.exists())
+
+    def test_rejects_mismatched_publication_receipts(self) -> None:
+        stage(self.build, self.pages, publish=True)
+        manifest_path = self.pages / MANIFEST_FILENAME
+        original = manifest_path.read_text()
+        restored = self.root / "restored"
+        cases = (
+            ("compressedSnapshot", "sha256", "0" * 64, "archive checksum"),
+            ("compressedSnapshot", "size", 1, "archive size"),
+            ("compressedSnapshot", "url", "other.gz", "archive name"),
+            ("snapshot", "size", 1, "Expanded SQLite size"),
+            ("snapshot", "size", self.raw.stat().st_size + 1, "Expanded SQLite size"),
+            ("snapshot", "size", True, "Invalid snapshot artifact identity"),
+            ("snapshot", "sha256", "unknown", "Invalid snapshot artifact identity"),
+            (None, "generatedAt", "2026-11-26T00:00:01+00:00", "SQLite metadata"),
+            (None, "snapshotSchemaVersion", "5", "SQLite metadata"),
+            (None, "manifestVersion", True, "Unsupported snapshot manifest"),
+        )
+        for section, key, value, error in cases:
+            with self.subTest(section=section, key=key, value=value):
+                manifest = json.loads(original)
+                entry = manifest if section is None else manifest[section]
+                entry[key] = value
+                manifest_path.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, error):
+                    stage(self.pages, restored, publish=False)
+                self.assertFalse(restored.exists())
 
     def test_refuses_a_rollback_journal_or_wal_sidecar(self) -> None:
         original = self.raw.read_bytes()
