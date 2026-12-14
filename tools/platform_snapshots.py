@@ -179,8 +179,10 @@ def _copy_rows(
                 if not col.primary_key
             },
         )
-    for batch in source.execute(records).mappings().partitions(1_000):
-        rows = [dict(row) for row in batch]
+    result = source.execute(records)
+    columns = result.keys()
+    for batch in result.partitions(1_000):
+        rows = [dict(zip(columns, row, strict=True)) for row in batch]
         if "fetch_id" in table.c:
             for row in rows:
                 row["fetch_id"] = fetch_ids[row["fetch_id"]]
