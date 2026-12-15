@@ -13,14 +13,14 @@ import logging
 import os
 import shutil
 import tempfile
-from collections.abc import Mapping
-from contextlib import AsyncExitStack, ExitStack
+from collections.abc import Generator, Mapping
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urljoin
 
 import httpx
@@ -802,6 +802,19 @@ async def _blackboard_gateway_http(
     )
 
 
+@contextmanager
+def _report_collection_failure(
+    stage: Literal[
+        "opening_blackboard", "preparing_guest_access", "collecting_course_content"
+    ],
+) -> Generator[None]:
+    try:
+        yield
+    except Exception:
+        logger.error("Blackboard collection failed at stage %s", stage)
+        raise
+
+
 async def collect_blackboard(
     config: BlackboardConfig | None = None,
     *,
@@ -813,12 +826,13 @@ async def collect_blackboard(
     results: dict[str, CrawlResult] = {}
     started = monotonic()
     async with AsyncExitStack() as resources:
-        session = await resources.enter_async_context(
-            GuestSession(config, client=client, download_dir=download_dir)
-        )
-        entry = await session.fetch_page(
-            await resource_url("blackboard.entry", {"base_url": config.base_url})
-        )
+        with _report_collection_failure("opening_blackboard"):
+            session = await resources.enter_async_context(
+                GuestSession(config, client=client, download_dir=download_dir)
+            )
+            entry = await session.fetch_page(
+                await resource_url("blackboard.entry", {"base_url": config.base_url})
+            )
         final_url = httpx.URL(entry.final_url)
         needs_gateway = _is_blackboard_https(final_url) and (
             final_url.path == _NETWORK_GATE
@@ -827,18 +841,21 @@ async def collect_blackboard(
         if needs_gateway:
             # Authenticate the university network gate and retain guest access
             # for Blackboard itself.
-            passport = USTCSession(after_login_services=False)
-            school = await resources.enter_async_context(passport)
-            if not await passport._try_service_http(
-                "Blackboard gateway",
-                partial(_blackboard_gateway_http, entry=entry),
-                school.client,
-            ):
-                raise RuntimeError("Blackboard gateway rejected the portal identity")
-            if session._owns_client:
-                await session.client.aclose()
-            session.client = school.client
-            session._owns_client = False
+            with _report_collection_failure("preparing_guest_access"):
+                passport = USTCSession(after_login_services=False)
+                school = await resources.enter_async_context(passport)
+                if not await passport._try_service_http(
+                    "Blackboard gateway",
+                    partial(_blackboard_gateway_http, entry=entry),
+                    school.client,
+                ):
+                    raise RuntimeError(
+                        "Blackboard gateway rejected the portal identity"
+                    )
+                if session._owns_client:
+                    await session.client.aclose()
+                session.client = school.client
+                session._owns_client = False
         logger.info(
             "Blackboard connection ready in %.1fs (university gateway %s)",
             monotonic() - started,
@@ -848,11 +865,12 @@ async def collect_blackboard(
             logger.info("Crawling Blackboard course %s", course.id)
             started = monotonic()
             before = session.request_count
-            results[course.id] = await crawl_course(
-                session,
-                course,
-                previous_resources=previous_resources,
-            )
+            with _report_collection_failure("collecting_course_content"):
+                results[course.id] = await crawl_course(
+                    session,
+                    course,
+                    previous_resources=previous_resources,
+                )
             logger.info(
                 "Blackboard course %s collected in %.1fs (%d requests)",
                 course.id,
