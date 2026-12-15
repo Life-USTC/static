@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from collections.abc import AsyncIterator, Mapping
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -482,6 +483,72 @@ class BlackboardBuilderTest(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
+    async def test_opening_failure_reports_stage_without_exception_details(
+        self,
+    ) -> None:
+        failure = RuntimeError("https://fixture.invalid/step?token=sensitive")
+        requests: list[str] = []
+
+        def send(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            raise failure
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+            with (
+                self.assertLogs("src.platforms.bb", level="ERROR") as logs,
+                self.assertRaises(RuntimeError) as caught,
+            ):
+                await collect_blackboard(self.config, client=client)
+
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(requests, ["/"])
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            ["Blackboard collection failed at stage opening_blackboard"],
+        )
+
+    async def test_course_entry_failure_logs_stage_but_empty_listing_succeeds(
+        self,
+    ) -> None:
+        launcher = "/webapps/blackboard/execute/launcher"
+
+        def send(
+            request: httpx.Request, *, requests: list[str], status: int
+        ) -> httpx.Response:
+            requests.append(request.url.path)
+            if request.url.path == launcher:
+                return httpx.Response(status, html="<p>fixture response body</p>")
+            return httpx.Response(200, html="<p>fixture guest session</p>")
+
+        for status in (503, 200):
+            with self.subTest(status=status):
+                requests: list[str] = []
+                transport = httpx.MockTransport(
+                    partial(send, requests=requests, status=status)
+                )
+                async with httpx.AsyncClient(transport=transport) as client:
+                    if status == 503:
+                        with (
+                            self.assertLogs("src.platforms.bb", level="ERROR") as logs,
+                            self.assertRaisesRegex(RuntimeError, "course entry failed"),
+                        ):
+                            await collect_blackboard(self.config, client=client)
+                        self.assertEqual(
+                            [record.getMessage() for record in logs.records],
+                            [
+                                "Blackboard collection failed at stage "
+                                "collecting_course_content"
+                            ],
+                        )
+                    else:
+                        with self.assertNoLogs("src.platforms.bb", level="ERROR"):
+                            result = await collect_blackboard(
+                                self.config, client=client
+                            )
+                        self.assertEqual(result.courses[COURSE_ID].contents, [])
+
+                self.assertEqual(requests, ["/", "/webapps/login", launcher])
+
     async def _verify_gateway(self, *, recheck_succeeds: bool) -> None:
         target = urlencode({"next": f"{BASE_URL}/"})
         gate_path = f"/nginx_auth/?{target}"
@@ -562,14 +629,26 @@ class BlackboardBuilderTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(USTCSession, "__aexit__", return_value=None),
             ):
                 if not recheck_succeeds:
-                    with self.assertRaisesRegex(RuntimeError, "gateway rejected"):
+                    with (
+                        self.assertLogs("src.platforms.bb", level="ERROR") as logs,
+                        self.assertRaisesRegex(RuntimeError, "gateway rejected"),
+                    ):
                         await collect_blackboard(
                             self.config, client=anonymous, download_dir=Path(directory)
                         )
+                    self.assertEqual(
+                        [record.getMessage() for record in logs.records],
+                        [
+                            "Blackboard collection failed at stage "
+                            "preparing_guest_access"
+                        ],
+                    )
+                    self.assertEqual(guest.requests, [])
                     return
-                result = await collect_blackboard(
-                    self.config, client=anonymous, download_dir=Path(directory)
-                )
+                with self.assertNoLogs("src.platforms.bb", level="ERROR"):
+                    result = await collect_blackboard(
+                        self.config, client=anonymous, download_dir=Path(directory)
+                    )
 
         self.assertTrue(result.courses[COURSE_ID].pages)
         self.assertEqual(guest.requests[0].url.params["action"], "guest_login")
