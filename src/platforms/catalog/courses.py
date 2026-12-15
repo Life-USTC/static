@@ -6,6 +6,7 @@ import logging
 from datetime import UTC, datetime
 from itertools import batched
 
+import httpx
 from sqlalchemy import delete, func, select
 
 from src.batch import fetch_in_batches, refresh_due
@@ -20,13 +21,17 @@ DETAIL_BATCH_SIZE = 100
 DETAIL_CONCURRENCY = 2
 DETAIL_REQUEST_INTERVAL_SECONDS = 0.15
 ABSENT = f"{CATALOG_COURSE_INFOS}_absent"
-OPTIONS = {"timeout": 60_000, "transient_retries": 1}
+REQUEST_TIMEOUT_MS = 60_000
 LOGGER = logging.getLogger(__name__)
 
 
-async def _search(session, keyword=""):
+async def _search(session, keyword="", *, transient_retries=1):
     payload = await request_json(
-        session, "catalog.searchCourses", {"keyword": keyword}, **OPTIONS
+        session,
+        "catalog.searchCourses",
+        {"keyword": keyword},
+        timeout=REQUEST_TIMEOUT_MS,
+        transient_retries=transient_retries,
     )
     index = {}
     for row in TeachCourseSearchResponse.model_validate(payload).root:
@@ -62,7 +67,8 @@ async def _details(session, requested, index):
             "catalog.courseProfiles",
             {"codes": list(codes)},
             include_url=True,
-            **OPTIONS,
+            timeout=REQUEST_TIMEOUT_MS,
+            transient_retries=1,
         )
         checked = {}
         for row in TeachCourseInfosResponse.model_validate(payload).root:
@@ -156,7 +162,13 @@ async def refresh_course_catalog(
     raw_absent = db.scalar(select(metadata.c.value).where(metadata.c.key == ABSENT))
     absent = json.loads(raw_absent) if raw_absent is not None else {}
 
-    index = await _search(session)
+    try:
+        index = await _search(session, transient_retries=2)
+    except httpx.HTTPError as error:
+        LOGGER.warning(
+            "Initial public course index request failed (%s)", type(error).__name__
+        )
+        raise
     if not index:
         raise ValueError("Public course search returned an empty index")
     if len(index) * 100 < len(previous) * 98:
