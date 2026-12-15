@@ -24,6 +24,8 @@ class YoungSeriesTest(unittest.TestCase):
                 "pid": "parent",
                 "itemName": "Session",
                 "itemStatus": 30,
+                "businessDeptId": "school-unit",
+                "bussinessDeptName": "Published school unit",
                 "canGivenHours": True,
                 "processInstanceId": "internal",
                 "itemPlaceDTO": {
@@ -42,6 +44,8 @@ class YoungSeriesTest(unittest.TestCase):
                     "pid": "parent",
                     "itemName": "Session",
                     "itemStatus": 30,
+                    "businessDeptId": "school-unit",
+                    "bussinessDeptName": "Published school unit",
                     "itemPlaceDTO": {"places": [{"placeInfo": "3A102"}]},
                 }
             ],

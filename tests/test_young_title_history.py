@@ -1,3 +1,4 @@
+import json
 from unittest import IsolatedAsyncioTestCase
 
 import httpx
@@ -53,6 +54,9 @@ class YoungTitleHistoryTest(IsolatedAsyncioTestCase):
             "examineStatus": 10,
             "delFlag": 0,
             "putaway": "0",
+            "businessDeptId": "school-unit",
+            "businessDeptName": "Published school unit",
+            "bussinessDeptName": "Previous school unit label",
             "processInstanceId": "private",
         }
         self.assertTrue(is_student_ended_record(row))
@@ -72,6 +76,15 @@ class YoungTitleHistoryTest(IsolatedAsyncioTestCase):
                 )
                 table = store.table(TITLE_HISTORY_SOURCE)
                 self.assertEqual(store.session.scalar(select(table.c.young_id)), "old")
+                payload = store.session.scalar(select(table.c.payload_json))
+                assert payload is not None
+                saved = json.loads(payload)
+                self.assertEqual(saved["businessDeptId"], "school-unit")
+                self.assertEqual(saved["businessDeptName"], "Published school unit")
+                self.assertEqual(
+                    saved["bussinessDeptName"], "Previous school unit label"
+                )
+                self.assertNotIn("processInstanceId", saved)
                 fetches = store.table("upstream_fetches")
                 self.assertEqual(
                     store.session.scalar(select(fetches.c.fetched_at)),
