@@ -47,6 +47,7 @@ CATALOG_FIELDS = frozenset(
         "activityLevel_dictText",
         "businessDeptId",
         "businessDeptName",
+        "bussinessDeptName",  # Alternate spelling used by the student API.
         "organizer",
         "organizer_dictText",
         "sponsor",
