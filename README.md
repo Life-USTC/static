@@ -59,6 +59,31 @@ uv run --frozen python -m tests.check_published_feeds
 目录不一致、请求失败或任一来源没有可用文章时，命令返回非零退出码。
 该检查不判断文章是否最新或频道是否对应，换源前仍需人工核对。
 
+### 核对微信公众号
+
+`uv run python -m tools.wechat_sources` 离线列出目录里的公众号编号和原标签。
+可选输入有重复的 `--id`、每行一条微信公开长链接的 UTF-8 文件 `--links`，
+以及 [crawler 目录](https://github.com/Life-USTC/crawler/blob/main/config/wechat.csv)
+格式的 `--registry`。给出任一输入后只核对指定账号。程序从长链接的 `__biz` 读取
+账号编号，不访问文章页。短链接无法直接确认归属，请提供已核实的编号。
+
+```sh
+uv run python -m tools.wechat_sources --id wechat-3013577784 --coverage
+uv run python -m tools.wechat_sources --links links.txt --weread --output new-accounts.csv
+```
+
+`--coverage` 从平台公开目录读取名称、收录篇数和最近发布时间。成功时 `server`
+为空表示该编号尚未出现在公开目录。`--weread` 通过
+[微信读书官方接口](https://github.com/Tencent/WeChatReading/blob/main/skills/book.md)
+核对名称和编号。仅此选项需要环境变量 `WEREAD_API_KEY` 或本地 `.env` 中的同名配置，
+可用 `--env-file` 指定文件。密钥只发送给微信读书，不要把它加入站点或构建任务。
+账号名称可查，仍可能没有可读的文章列表。以上命令都无法证明历史收录完整。
+
+`--output` 只新建 CSV，写入微信读书核验通过的编号和名称。别名和校内站点留空，
+请核查归属后合并到 crawler 目录，并保留既有别名和站点。结果不修改 iOS 订阅配置。
+返回码 1 表示核验不完整或公开目录不可用，可能已有部分核验结果。返回码 2 表示
+输入、配置或文件写入失败。
+
 ## 数据从哪来
 
 采集任务通过锁定版本的 Go 助手使用 Client Core 的 Passport、Catalog、JW、Young 和 Blackboard
