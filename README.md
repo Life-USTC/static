@@ -110,6 +110,17 @@ python3 -m tools.snapshot_health --published --max-age-hours 24
 - 退出码 1 表示读取失败、文件不一致、采集降级、来源不可用、时间未知或超过时限。
 - 退出码 2 表示参数错误。`--platform` 用于本地采集结果检查。
 
+另外核对 Server 实际导入的快照时，可显式读取 Server 的公开回执。
+
+```sh
+python3 -m tools.snapshot_health --published \
+  --applied-url https://life-ustc.tiankaima.dev/api/catalog/snapshot
+```
+
+工具要求原始 SQLite 的 SHA-256 和 PostgreSQL 毫秒精度的生成时间都一致，
+并单独显示 Server 记录的 Young 来源同步时间。回执较旧、不一致、尚无导入记录或无法读取时，
+命令返回 1。缓存是否已清除需要另行核对。
+
 ```sh
 go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"
 ```

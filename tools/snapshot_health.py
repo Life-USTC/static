@@ -7,6 +7,7 @@ import sys
 from datetime import UTC, datetime
 from http.client import HTTPException
 from pathlib import Path
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 if not __package__:
@@ -125,6 +126,14 @@ def _semester_count(data: dict, name: str) -> int:
     return len(ids)
 
 
+def _matching_publication(manifest: dict, status: dict) -> bool:
+    return (
+        manifest["snapshot"]["sha256"] == status.get("snapshotSha256")
+        and manifest["generatedAt"] == status.get("generatedAt")
+        and manifest["health"] == status.get("health")
+    )
+
+
 def publication_summary(
     manifest: dict, status: dict, now: datetime, max_age_hours: int | None = None
 ) -> tuple[str, bool]:
@@ -147,11 +156,7 @@ def publication_summary(
         or not isinstance(scope, dict)
     ):
         raise ValueError("Invalid publication")
-    if (
-        digest != status.get("snapshotSha256")
-        or manifest["generatedAt"] != status.get("generatedAt")
-        or health != status.get("health")
-    ):
+    if not _matching_publication(manifest, status):
         return "Published files disagree. Retry after the publication finishes.", False
 
     curriculum = _semester_count(scope, "unavailableCurriculumSemesterJwIds")
@@ -195,7 +200,72 @@ def publication_summary(
     return "\n".join(lines), ok
 
 
-def check_publication(max_age_hours: int | None) -> None:
+def applied_snapshot_summary(manifest: dict, receipt: dict) -> tuple[str, bool]:
+    """Compare a Server receipt with an already validated publication."""
+    snapshot = receipt.get("snapshot")
+    if snapshot is None and "snapshot" in receipt:
+        return "Server has no applied snapshot.", False
+    if not isinstance(snapshot, dict) or "youngSyncedAt" not in snapshot:
+        raise ValueError("Invalid applied snapshot receipt")
+    digest = snapshot.get("sha256")
+    generated = _published_time(snapshot.get("generatedAt"))
+    young = _published_time(snapshot["youngSyncedAt"])
+    published = _published_time(manifest["generatedAt"])
+    if (
+        not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or generated is None
+        or published is None
+        or (young is None and snapshot["youngSyncedAt"] is not None)
+    ):
+        raise ValueError("Invalid applied snapshot receipt")
+
+    # Bridge truncates both UTC clocks to PostgreSQL timestamp(3).
+    published = published.replace(microsecond=published.microsecond // 1000 * 1000)
+    same_digest = digest == manifest["snapshot"]["sha256"]
+    matches = same_digest and generated == published
+    if matches:
+        result = "Applied snapshot matches the publication."
+    elif not same_digest and generated < published:
+        result = "Server has an older applied snapshot."
+    else:
+        result = "Applied snapshot differs from the publication."
+    young_time = (
+        young.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        if young
+        else "unknown"
+    )
+    return (
+        f"{result}\n"
+        f"Applied snapshot {digest} at {generated.isoformat()}\n"
+        f"Young last synced {young_time}",
+        matches,
+    )
+
+
+def _applied_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme in ("http", "https")
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.fragment
+            and (parsed.port is None or parsed.port > 0)
+            and not any(char.isspace() for char in value)
+        ):
+            return value
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(
+        "expected an HTTP(S) URL without credentials or a fragment"
+    )
+
+
+def check_publication(
+    max_age_hours: int | None, applied_url: str | None = None
+) -> None:
     base = "https://static.life-ustc.tiankaima.dev/"
     headers = {"Cache-Control": "no-cache", "Accept": "application/json"}
     try:
@@ -207,6 +277,15 @@ def check_publication(max_age_hours: int | None) -> None:
     except (OSError, HTTPException, ValueError, RecursionError):
         raise SystemExit("Could not read a valid published snapshot report") from None
     print(summary)
+    if applied_url is not None and _matching_publication(manifest, status):
+        try:
+            receipt = read_json(Request(applied_url, headers=headers))
+            applied, applied_ok = applied_snapshot_summary(manifest, receipt)
+        except (OSError, HTTPException, ValueError, RecursionError):
+            applied, applied_ok = "Applied snapshot receipt unavailable.", False
+        print(applied)
+        print("Cache confirmation needs a separate receipt.")
+        ok = ok and applied_ok
     if not ok:
         raise SystemExit(1)
 
@@ -230,6 +309,11 @@ def main() -> None:
         help="Maximum age of the publication and every collector success",
     )
     parser.add_argument(
+        "--applied-url",
+        type=_applied_url,
+        help="Compare the publication with Server's applied snapshot receipt",
+    )
+    parser.add_argument(
         "--platform", choices=("all", *PLATFORM_BUILDERS), default="all"
     )
     args = parser.parse_args()
@@ -237,10 +321,12 @@ def main() -> None:
         not args.published or args.max_age_hours <= 0
     ):
         parser.error("--max-age-hours requires --published and a positive integer")
+    if args.applied_url is not None and not args.published:
+        parser.error("--applied-url requires --published")
     if args.published:
         if args.platform != "all":
             parser.error("--platform selects local collector artifacts only")
-        check_publication(args.max_age_hours)
+        check_publication(args.max_age_hours, args.applied_url)
         return
     failures = incomplete_collectors(args.directory, args.platform)
     if failures:

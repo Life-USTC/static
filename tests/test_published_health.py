@@ -162,6 +162,125 @@ class PublishedHealthTest(unittest.TestCase):
         )
         self.assertIn("blackboard", output.getvalue())
 
+    def test_opt_in_compares_the_exact_applied_snapshot_at_postgres_precision(self):
+        stamp = "2026-12-13T16:30:00.842746+08:00"
+        self.manifest["generatedAt"] = self.status["generatedAt"] = stamp
+        receipt = {
+            "snapshot": {
+                "sha256": "b" * 64,
+                "generatedAt": "2026-12-13T08:30:00.842Z",
+                "youngSyncedAt": "2026-12-13T08:28:45.906Z",
+            }
+        }
+        url = "https://server.example/api/catalog/snapshot"
+        with (
+            patch("sys.argv", ["snapshot_health", "--published", "--applied-url", url]),
+            patch(
+                "tools.request_import.urlopen",
+                side_effect=[
+                    io.BytesIO(json.dumps(value).encode())
+                    for value in (self.manifest, self.status, receipt)
+                ],
+            ) as fetch,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            main()
+        request = fetch.call_args_list[2].args[0]
+        self.assertEqual(request.full_url, url)
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.get_header("Cache-control"), "no-cache")
+        self.assertIn("Applied snapshot matches the publication", output.getvalue())
+        self.assertIn("Young last synced 2026-12-13T08:28:45.906Z", output.getvalue())
+        self.assertIn("Cache confirmation needs a separate receipt", output.getvalue())
+
+    def test_opt_in_distinguishes_lag_mismatch_absence_and_bad_responses(self):
+        applied = {
+            "sha256": "b" * 64,
+            "generatedAt": "2026-12-13T08:30:00.000Z",
+            "youngSyncedAt": None,
+        }
+        another = applied | {"sha256": "c" * 64}
+        earlier = "2026-12-13T08:00:00.000Z"
+        later = "2026-12-13T09:00:00.000Z"
+        cases = (
+            ({"snapshot": applied}, "Young last synced unknown", 0),
+            (
+                {"snapshot": another | {"generatedAt": earlier}},
+                "older applied snapshot",
+                1,
+            ),
+            ({"snapshot": another}, "Applied snapshot differs", 1),
+            (
+                {"snapshot": applied | {"generatedAt": earlier}},
+                "Applied snapshot differs",
+                1,
+            ),
+            (
+                {"snapshot": another | {"generatedAt": later}},
+                "Applied snapshot differs",
+                1,
+            ),
+            ({"snapshot": None}, "Server has no applied snapshot", 1),
+            ({}, "Applied snapshot receipt unavailable", 1),
+            ({"snapshot": "private"}, "Applied snapshot receipt unavailable", 1),
+            (
+                {"snapshot": applied | {"sha256": "B" * 64}},
+                "Applied snapshot receipt unavailable",
+                1,
+            ),
+            (
+                {"snapshot": applied | {"youngSyncedAt": "private"}},
+                "Applied snapshot receipt unavailable",
+                1,
+            ),
+            (TimeoutError("private"), "Applied snapshot receipt unavailable", 1),
+        )
+        argv = [
+            "snapshot_health",
+            "--published",
+            "--applied-url",
+            "https://server.example/snapshot",
+        ]
+        for receipt, message, exit_code in cases:
+            with (
+                self.subTest(receipt=receipt),
+                patch("sys.argv", argv),
+                patch(
+                    "tools.snapshot_health.read_json",
+                    side_effect=[self.manifest, self.status, receipt],
+                ),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                if exit_code:
+                    with self.assertRaises(SystemExit) as error:
+                        main()
+                    self.assertEqual(error.exception.code, exit_code)
+                else:
+                    main()
+                self.assertIn(message, output.getvalue())
+                self.assertNotIn("private", output.getvalue())
+
+    def test_opt_in_skips_server_read_when_publication_files_disagree(self):
+        argv = [
+            "snapshot_health",
+            "--published",
+            "--applied-url",
+            "https://server.example/snapshot",
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch(
+                "tools.snapshot_health.read_json",
+                side_effect=[self.manifest, self.status | {"snapshotSha256": "c" * 64}],
+            ) as read,
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(SystemExit) as error,
+        ):
+            main()
+        self.assertEqual(error.exception.code, 1)
+        self.assertEqual(read.call_count, 2)
+        self.assertIn("Published files disagree", output.getvalue())
+
     def test_unavailable_or_invalid_responses_never_print_the_payload(self):
         for response in (
             TimeoutError("private"),
@@ -197,6 +316,9 @@ class PublishedHealthTest(unittest.TestCase):
             ["artifacts", "--max-age-hours", "2"],
             ["--published", "--platform", "jw"],
             ["artifacts", "--published"],
+            ["artifacts", "--applied-url", "https://server.example/snapshot"],
+            ["--published", "--applied-url", "file:///private"],
+            ["--published", "--applied-url", "https://private@server.example/snapshot"],
         ):
             with (
                 self.subTest(args=args),
