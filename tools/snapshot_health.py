@@ -230,6 +230,7 @@ def applied_snapshot_summary(manifest: dict, receipt: dict) -> tuple[str, bool]:
         result = "Server has an older applied snapshot."
     else:
         result = "Applied snapshot differs from the publication."
+    generated_time = generated.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     young_time = (
         young.isoformat(timespec="milliseconds").replace("+00:00", "Z")
         if young
@@ -237,7 +238,8 @@ def applied_snapshot_summary(manifest: dict, receipt: dict) -> tuple[str, bool]:
     )
     return (
         f"{result}\n"
-        f"Applied snapshot {digest} at {generated.isoformat()}\n"
+        f"Applied snapshot {digest}\n"
+        f"Generated {generated_time}\n"
         f"Young last synced {young_time}",
         matches,
     )

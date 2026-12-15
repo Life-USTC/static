@@ -190,6 +190,7 @@ class PublishedHealthTest(unittest.TestCase):
         self.assertEqual(request.get_method(), "GET")
         self.assertEqual(request.get_header("Cache-control"), "no-cache")
         self.assertIn("Applied snapshot matches the publication", output.getvalue())
+        self.assertIn("Generated 2026-12-13T08:30:00.842Z", output.getvalue())
         self.assertIn("Young last synced 2026-12-13T08:28:45.906Z", output.getvalue())
         self.assertIn("Cache confirmation needs a separate receipt", output.getvalue())
 
