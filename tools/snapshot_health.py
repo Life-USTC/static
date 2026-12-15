@@ -281,7 +281,8 @@ def check_publication(
     print(summary)
     if applied_url is not None and _matching_publication(manifest, status):
         try:
-            receipt = read_json(Request(applied_url, headers=headers))
+            receipt_headers = headers | {"User-Agent": "Life-USTC-Snapshot-Health/1.0"}
+            receipt = read_json(Request(applied_url, headers=receipt_headers))
             applied, applied_ok = applied_snapshot_summary(manifest, receipt)
         except (OSError, HTTPException, ValueError, RecursionError):
             applied, applied_ok = "Applied snapshot receipt unavailable.", False
