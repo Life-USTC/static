@@ -34,6 +34,78 @@ def profile(code):
 
 
 class PublicCourseFixtureTest(unittest.IsolatedAsyncioTestCase):
+    async def test_initial_index_retries_two_transient_failures(self):
+        attempts = []
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            attempts.append((request.method, str(request.url)))
+            if request.method == "GET":
+                if len(attempts) <= 2:
+                    raise httpx.ConnectError("fixture unreachable", request=request)
+                return httpx.Response(200, json=[summary("COURSE-01")])
+            return httpx.Response(200, json=[profile("COURSE-01")])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            with closing(SQLiteModelStore(":memory:")) as store:
+                with patch("src.http.retry_delay", return_value=0):
+                    await refresh_course_catalog(
+                        RequestSession(client=client, page=None), store
+                    )
+                self.assertEqual(
+                    store.conn.execute(f"SELECT code FROM {TABLE}").fetchall(),
+                    [("COURSE-01",)],
+                )
+        self.assertEqual(
+            attempts,
+            [("GET", COURSE_SEARCH_URL)] * 3 + [("POST", COURSE_INFOS_URL)],
+        )
+
+    async def test_initial_index_failure_preserves_the_validated_catalogue(self):
+        failure = None
+        attempts = []
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            attempts.append((request.method, str(request.url)))
+            if request.method == "POST":
+                return httpx.Response(200, json=[profile("COURSE-01")])
+            if failure is httpx.ConnectError:
+                raise httpx.ConnectError("fixture unreachable", request=request)
+            if failure is httpx.HTTPStatusError:
+                return httpx.Response(400)
+            return httpx.Response(200, json=[summary("COURSE-01")])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            with closing(SQLiteModelStore(":memory:")) as store:
+                session = RequestSession(client=client, page=None)
+                await refresh_course_catalog(session, store)
+                previous = list(store.conn.iterdump())
+                for failure, attempt_count in [
+                    (httpx.ConnectError, 3),
+                    (httpx.HTTPStatusError, 1),
+                ]:
+                    with self.subTest(error=failure.__name__):
+                        attempts.clear()
+                        with (
+                            patch("src.http.retry_delay", return_value=0),
+                            self.assertLogs(
+                                "src.platforms.catalog.courses", level="WARNING"
+                            ) as logs,
+                            self.assertRaises(failure),
+                        ):
+                            await refresh_course_catalog(session, store)
+                        self.assertEqual(
+                            attempts, [("GET", COURSE_SEARCH_URL)] * attempt_count
+                        )
+                        self.assertEqual(
+                            logs.output,
+                            [
+                                "WARNING:src.platforms.catalog.courses:"
+                                "Initial public course index request failed "
+                                f"({failure.__name__})"
+                            ],
+                        )
+                        self.assertEqual(list(store.conn.iterdump()), previous)
+
     async def test_captured_catalog_responses_are_persisted_to_sqlite(self):
         # One unchanged search row and its detail from the 2026-11-20 snapshot.
         path = Path(__file__).parent / "fixtures/catalog/public_course_mpad6452p.json"
