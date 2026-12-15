@@ -84,6 +84,26 @@ uv run python -m tools.wechat_sources --links links.txt --weread --output new-ac
 返回码 1 表示核验不完整或公开目录不可用，可能已有部分核验结果。返回码 2 表示
 输入、配置或文件写入失败。
 
+### 订阅公众号归档
+
+用 RSS 阅读器导入[全部公众号的 OPML](https://life-ustc.tiankaima.dev/news/sources/wechat.opml)，
+或单独添加[中科大LUG 的 RSS](https://life-ustc.tiankaima.dev/news/sources/wechat-3013577784/feed.xml)。
+每个账号有独立频道，按文章日期从新到旧展示已收录的前 20 篇，缺少日期的排在最后。
+[历史列表](https://life-ustc.tiankaima.dev/news?organizationLevel=wechat)保留更早的记录。
+归档可能缺少部分历史文章和新推送。
+
+用 `--opml` 只导出需要的公众号。可沿用上面的 `--id`、`--links` 和 `--registry`。
+不指定账号时，使用本仓库订阅源目录中的公众号。命令自动执行 `--coverage`，
+根据平台公开名称和账号编号生成订阅地址，无需微信读书密钥。
+
+```sh
+uv run python -m tools.wechat_sources --id wechat-3013577784 --id wechat-2392717874 --opml campus.opml
+```
+
+已登记但暂无文章的公众号也会写入文件。公开目录不可用或任何账号未登记时，
+命令返回 1，不生成缺少账号的文件。目标文件已存在时返回 2，原文件保持不变。
+导出不会改动 `static/feed_source.json` 或 iOS 的已保存选择。
+
 ## 数据从哪来
 
 采集任务通过锁定版本的 Go 助手使用 Client Core 的 Passport、Catalog、JW、Young 和 Blackboard

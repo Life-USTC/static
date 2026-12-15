@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,7 +19,8 @@ from dotenv import dotenv_values
 
 INVENTORY = Path(__file__).resolve().parents[1] / "static/feed_source.json"
 GATEWAY = "https://i.weread.qq.com/api/agent/gateway"
-DIRECTORY = "https://life-ustc.tiankaima.dev/api/publications/sources"
+SITE = "https://life-ustc.tiankaima.dev"
+DIRECTORY = f"{SITE}/api/publications/sources"
 
 
 def account_id(value: str) -> str:
@@ -77,6 +79,10 @@ def api_key(path: Path) -> str:
     return key
 
 
+def source_id(mp_id: str) -> str:
+    return "wechat-" + mp_id.removeprefix("MP_WXS_")
+
+
 def coverage(client: httpx.Client) -> dict[str, dict]:
     response = client.send(httpx.Request("GET", DIRECTORY))
     response.raise_for_status()
@@ -85,12 +91,44 @@ def coverage(client: httpx.Client) -> dict[str, dict]:
     )
     result = {}
     for row in group["sources"]:
-        result[account_id(row["id"])] = {
-            "name": row["name"],
+        mp_id = account_id(row["id"])
+        name = row["name"]
+        if (
+            row["id"] != source_id(mp_id)
+            or mp_id in result
+            or not isinstance(name, str)
+            or not name.strip()
+            or not name.isprintable()
+        ):
+            raise ValueError
+        result[mp_id] = {
+            "name": name,
             "articles": row["publicationCount"],
             "latest": row["lastPublishedAt"],
         }
     return result
+
+
+def subscriptions(selected: dict[str, str], directory: dict[str, dict]) -> bytes:
+    """Export published names and fixed archive URLs, never input labels or links."""
+    root = ET.Element("opml", version="2.0")
+    head = ET.SubElement(root, "head")
+    ET.SubElement(head, "title").text = "Life@USTC · 微信公众号归档"
+    body = ET.SubElement(root, "body")
+    for mp_id in selected:
+        name = directory[mp_id]["name"]
+        source = source_id(mp_id)
+        ET.SubElement(
+            body,
+            "outline",
+            type="rss",
+            text=name,
+            title=name,
+            xmlUrl=f"{SITE}/news/sources/{source}/feed.xml",
+            htmlUrl=f"{SITE}/news?source={source}",
+        )
+    ET.indent(root)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def profile(client: httpx.Client, key: str, mp_id: str) -> str | None:
@@ -136,10 +174,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--links", type=Path, help="one public long link per line")
     parser.add_argument("--registry", type=Path, help="crawler account CSV")
     parser.add_argument("--coverage", action="store_true", help="compare public counts")
+    parser.add_argument(
+        "--opml",
+        type=Path,
+        help="save selected public archive feeds (implies --coverage)",
+    )
     parser.add_argument("--weread", action="store_true", help="check public profiles")
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--output", type=Path, help="new CSV for verified accounts")
     args = parser.parse_args(argv)
+    if args.opml:
+        args.coverage = True
     if args.output and not args.weread:
         parser.error("--output requires --weread")
     try:
@@ -185,6 +230,20 @@ def main(argv: list[str] | None = None) -> int:
                     failed = True
             report.append(row)
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.opml:
+        if not rows.keys() <= directory.keys():
+            print(
+                "OPML requires all selected accounts in the public directory.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            data = subscriptions(rows, directory)
+            with args.opml.open("xb") as stream:
+                stream.write(data)
+        except OSError:
+            print("Cannot create a new OPML file.", file=sys.stderr)
+            return 2
     if args.output and verified:
         try:
             export(args.output, verified)

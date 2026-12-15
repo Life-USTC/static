@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -88,6 +89,88 @@ class WeChatSourceTest(unittest.TestCase):
         self.check_cli("--id", "MP_WXS_0000", status=2)
         registry.write_text("id,name\nMP_WXS_12345\n")
         self.check_cli("--registry", str(registry), status=2)
+
+    def directory(self, *names):
+        def reply(request):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(str(request.url), sources.DIRECTORY)
+            self.assertNotIn("authorization", request.headers)
+            self.assertNotIn("cookie", request.headers)
+            rows = [
+                dict(id=sid, name=name, publicationCount=0, lastPublishedAt=None)
+                for sid, name in names
+            ]
+            group = {"organizationLevel": "wechat", "sources": rows}
+            return httpx.Response(200, json={"groups": [group]})
+
+        return reply
+
+    def test_export_selected_feeds_including_empty_accounts(self):
+        opml = self.root / "new.opml"
+        links = self.root / "links.txt"
+        links.write_text(ARTICLE + "&extra=private-field")
+        registry = self.root / "registry.csv"
+        registry.write_text(f"id,name\n{LUG},本机别名\n")
+        name = '中科大 <LUG> & "Linux"'
+        handler = self.directory(
+            ("wechat-3013577784", name),
+            ("wechat-67890", "未选择"),
+            ("wechat-12345", "尚无文章"),
+        )
+        args = (
+            "--id",
+            SECOND,
+            "--links",
+            str(links),
+            "--registry",
+            str(registry),
+            "--opml",
+            str(opml),
+        )
+        with patch("tools.wechat_sources.api_key", side_effect=AssertionError):
+            rows = self.check_cli(*args, handler=handler)
+        self.assertEqual([r["server"]["articles"] for r in rows], [0, 0])
+        root = ET.parse(opml).getroot()
+        self.assertEqual((root.tag, root.get("version")), ("opml", "2.0"))
+        outlines = root.findall("body/outline")
+        self.assertEqual([n.get("text") for n in outlines], ["尚无文章", name])
+        for node, sid in zip(
+            outlines, ("wechat-12345", "wechat-3013577784"), strict=True
+        ):
+            self.assertEqual(node.get("type"), "rss")
+            self.assertEqual(node.get("text"), node.get("title"))
+            self.assertEqual(
+                node.get("xmlUrl"), f"{sources.SITE}/news/sources/{sid}/feed.xml"
+            )
+            self.assertEqual(node.get("htmlUrl"), f"{sources.SITE}/news?source={sid}")
+        for private in ("本机别名", "private-field", KEY, "mp.weixin.qq.com"):
+            self.assertNotIn(private, opml.read_text())
+        opml.write_text("preserve")
+        self.check_cli(*args, handler=handler, status=2)
+        self.assertEqual(opml.read_text(), "preserve")
+
+    def test_export_requires_complete_unambiguous_directory(self):
+        opml = self.root / "new.opml"
+        lug = ("wechat-3013577784", "中科大LUG")
+        other = ("wechat-12345", "科大")
+        for handler in (
+            self.directory(lug),
+            self.directory(lug, other, other),
+            self.directory(lug, (SECOND, "非平台编号")),
+            self.directory(lug, ("wechat-12345", "不可见\x00")),
+            lambda _: httpx.Response(503),
+        ):
+            self.check_cli(
+                "--id",
+                LUG,
+                "--id",
+                SECOND,
+                "--opml",
+                str(opml),
+                handler=handler,
+                status=1,
+            )
+            self.assertFalse(opml.exists())
 
     def test_public_counts_and_private_lookups_use_separate_headers(self):
         def service(request):
