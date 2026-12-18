@@ -121,6 +121,18 @@ python3 -m tools.snapshot_health --published \
 并单独显示 Server 记录的 Young 来源同步时间。回执较旧、不一致、尚无导入记录或无法读取时，
 命令返回 1。缓存是否已清除需要另行核对。
 
+### 自动监控
+
+- [Static Snapshot](.github/workflows/build.yml) 的 `Confirm Server import` 在通知入队后每分钟读取公开回执，
+  只接受本次构建的哈希和生成时间。摘要显示从生成到首次确认的秒数，包括 Pages 发布、排队和采样等待。
+  超过 10 分钟会标记警告，监测 30 分钟仍未确认则任务失败。重跑历史任务时，旧快照可能已被后续发布替代。
+- [Snapshot monitor](.github/workflows/snapshot-monitor.yml) 每小时第 43 分钟独立检查，可手动运行。
+  发布或任一采集器成功时间超过 36 小时、采集降级、发布文件不一致或 Server 未跟上都会使检查失败。
+  短暂异常会重试两次，新发布的完整快照有 30 分钟导入宽限期。可在本地运行 `python3 -m tools.monitor_snapshot`。
+- 检查失败时先查看 Actions 摘要的采集结果和哈希。若 Server 落后，按
+  [Bridge 排查步骤](https://github.com/Life-USTC/static-import-bridge#following-a-publication)
+  核对原发布任务的 delivery ID、队列错误和缓存回执。监控只读，不会重新发送导入请求。
+
 ```sh
 go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"
 ```

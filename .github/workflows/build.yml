@@ -290,3 +290,20 @@ jobs:
           test -n "$STATIC_IMPORT_WEBHOOK_URL" || { echo "::error::STATIC_IMPORT_WEBHOOK_URL is required"; exit 1; }
           test -n "$STATIC_IMPORT_WEBHOOK_SECRET" || { echo "::error::STATIC_IMPORT_WEBHOOK_SECRET is required"; exit 1; }
           python tools/request_import.py
+
+  verify-import:
+    name: Confirm Server import
+    needs: [assemble, request-import]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the exact deployment and report latency
+        shell: bash
+        env:
+          STATIC_IMPORT_SNAPSHOT: ${{ needs.assemble.outputs.snapshot }}
+        run: python3 -m tools.monitor_snapshot | tee -a "$GITHUB_STEP_SUMMARY"
