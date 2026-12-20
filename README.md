@@ -9,14 +9,21 @@ GitHub Pages，由 [Static Import Bridge](https://github.com/Life-USTC/static-im
 
 | 产物 | 内容 |
 |------|------|
-| `life-ustc-static.sqlite.gz` | 完整本地 SQLite 压缩包，包含新增目录资料；增量构建优先恢复此文件 |
+| `life-ustc-static.sqlite.gz` | 完整 SQLite 快照，供 Bridge 导入及增量构建恢复 |
 | `snapshot-manifest.json` | 快照 schema、生成时间、原始/压缩 SHA-256 与大小、来源不可用范围及 `complete` / `degraded` 健康状态；Bridge 先读取它避免重复下载 |
 | `build-status.json` | 各采集器本次结果、最近一次成功时间及沿用旧课表的学期 |
-| `life-ustc-static.sqlite` | 兼容下载，包含规范化后的上游响应（课程 / 课表 / Blackboard 公开课程资料索引等） |
 | `life-ustc-static-guesses.sqlite` | 无法直接从上游键出的推断关系 |
 | `schemas/upstream/*.expected.schema.json` | 从 Pydantic 生成的上游契约 |
 | `bus_data*.json` / `geo_data.json` / `building_img_rules.json` / `feed_source.json` / `imgs/` | 校车、地理、建筑图规则、订阅源元数据与图片 |
 | `room_maps.json` / `imgs/rooms/` | 由 `room_map_annotations.json` 生成的、按房间高亮的楼层图 |
+
+Pages 已停止提供旧的精简版 `/life-ustc-static.sqlite`。原来直接下载该文件的脚本请改读
+[`snapshot-manifest.json`](https://static.life-ustc.tiankaima.dev/snapshot-manifest.json)
+中的 `compressedSnapshot.url`，相对清单地址下载 gzip 并解压。解压后是完整数据库，
+包含旧精简版省略的课程目录、教务和 Young 数据。本地构建和缓存仍使用 `life-ustc-static.sqlite`。
+
+打包时统计整站文件大小。Actions 摘要显示已用和剩余字节数，达到 1 GB 预算的 90% 时发出警告，
+超过 1,000,000,000 字节时停止发布。
 
 构建环境可用 `pigz` 时，完整 SQLite 快照最多用四个线程压缩。其他环境使用 Python gzip。
 manifest 记录实际发布的压缩包及解压后的快照校验值。

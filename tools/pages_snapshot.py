@@ -1,4 +1,4 @@
-"""Publish exact compressed SQLite and an older-client projection."""
+"""Publish one complete gzip snapshot and restore verified SQLite caches."""
 
 import argparse
 import gzip
@@ -11,87 +11,29 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sqlalchemy import (
-    Connection,
-    MetaData,
-    Table,
-    delete,
-    func,
-    literal,
-    select,
-    true,
-)
+from sqlalchemy import Connection, MetaData, Table, literal, select, true
 
-from src.sqlite_backend import begin_sqlite_transaction, sqlite_driver
+from src.sqlite_backend import begin_sqlite_transaction
 from src.sqlite_store import SNAPSHOT_FILENAME
 from tools.snapshot_health import build_health, collector_report
 from tools.sqlite_file import (
     check_foreign_keys,
     check_snapshot_integrity,
     snapshot_connection,
-    vacuum_snapshot,
 )
 
 FULL_SNAPSHOT_FILENAME = SNAPSHOT_FILENAME + ".gz"
 MANIFEST_FILENAME = "snapshot-manifest.json"
 MANIFEST_MAX_BYTES = 64 * 1024
 PAGES_MAX_BYTES = 1_000_000_000
-CATALOG = re.compile(
-    r"catalog_teach_(?:course_(?:infos|search|substitute_pool_list|groups?|module_info)"
-    r"|lesson_infos|program_(?:tree|info|courses)|public_(?:semester_list|lesson_list_for_teach))"
-    r"(?:_|$)"
-)
-TERM_METADATA = re.compile(r"catalog_semester_details_[0-9]+$")
 DIAGNOSTICS = (".*", "*.observed.schema.json", "contract-report.json")
-# Bridge reads the exact gzip snapshot. These tables would duplicate Young
-# payloads in the legacy SQLite file without serving existing legacy readers.
-FULL_ONLY_YOUNG = {
-    "young_event_payloads",
-    "young_student_series_items",
-    "young_student_title_history",
-}
 
 
-def _omitted_from_legacy(name: str | None) -> bool:
-    return bool(
-        name
-        and (
-            name in FULL_ONLY_YOUNG
-            or name.startswith("jw_catalog_")
-            or CATALOG.match(name)
-        )
-    )
-
-
-def _legacy_metadata_excluded(name: str | None) -> bool:
-    return _omitted_from_legacy(name) or bool(
-        name
-        and (
-            name.startswith(("young_series_", "young_title_history_"))
-            or TERM_METADATA.match(name)
-        )
-    )
-
-
-def compact(db: Connection) -> None:
-    schema = MetaData()
-    schema.reflect(bind=db)
-    removed = [
-        table for table in schema.tables.values() if _omitted_from_legacy(table.name)
-    ]
-    retained = [table for table in schema.tables.values() if table not in removed]
-    for table in retained:
-        for foreign_key in table.foreign_keys:
-            parent = foreign_key.column.table
-            if parent in removed:
-                raise ValueError(f"{table.name} references omitted table {parent.name}")
-    schema.drop_all(db, tables=removed)
-    driver = sqlite_driver(db)
-    driver.create_function("omit_catalog", 1, _omitted_from_legacy)
-    driver.create_function("omit_metadata", 1, _legacy_metadata_excluded)
-    fetches = schema.tables["upstream_fetches"]
-    db.execute(delete(fetches).where(func.omit_catalog(fetches.c.source)))
-    for table in retained:
+def _check_references(db: Connection, fetches: Table) -> None:
+    check_foreign_keys(db, "Broken foreign key in SQLite snapshot")
+    # Many normalized tables store fetch_id without a declared foreign key.
+    fetches.metadata.reflect(bind=db)
+    for table in fetches.metadata.tables.values():
         if "fetch_id" not in table.c:
             continue
         missing = (
@@ -102,10 +44,6 @@ def compact(db: Connection) -> None:
         )
         if db.execute(missing).first() is not None:
             raise ValueError(f"{table.name} contains a missing fetch reference")
-    metadata = schema.tables["metadata"]
-    db.execute(delete(metadata).where(func.omit_metadata(metadata.c.key)))
-    check_foreign_keys(db, "Incomplete legacy SQLite relationships")
-    vacuum_snapshot(db)
 
 
 def _artifact_identity(entry: object) -> tuple[int, str]:
@@ -234,9 +172,8 @@ def _semester_ids(metadata: dict[str, str], key: str) -> list[int]:
     return [int(value) for value in metadata.get(key, "").split(",") if value]
 
 
-def _write_manifest(staged: Path, db: Connection, table: Table) -> None:
+def _write_manifest(staged: Path, snapshot: Path, db: Connection, table: Table) -> None:
     metadata = dict(db.execute(select(table.c.key, table.c.value)).all())
-    snapshot = staged / SNAPSHOT_FILENAME
     compressed = staged / FULL_SNAPSHOT_FILENAME
     status_path = staged / "build-status.json"
     assembled = json.loads(status_path.read_text(encoding="utf-8"))
@@ -290,7 +227,9 @@ def _write_manifest(staged: Path, db: Connection, table: Table) -> None:
     )
 
 
-def stage(source: Path, target: Path, *, publish: bool) -> None:
+def stage(source: Path, target: Path, *, publish: bool) -> int | None:
+    """Atomically prepare a site or restore a cache. Return the published byte count."""
+    total = None
     source, target = source.resolve(), target.resolve()
     if source.is_relative_to(target) or target.is_relative_to(source):
         raise ValueError("Source and destination must be separate directories")
@@ -305,7 +244,8 @@ def stage(source: Path, target: Path, *, publish: bool) -> None:
         if publish:
             ignore.extend(DIAGNOSTICS)
         shutil.copytree(source, staged, ignore=shutil.ignore_patterns(*ignore))
-        snapshot = staged / SNAPSHOT_FILENAME
+        # Only a restored collector cache needs the raw database in its output.
+        snapshot = (Path(scratch) if publish else staged) / SNAPSHOT_FILENAME
         expected_metadata = copy_snapshot(source, snapshot, publish)
         with snapshot_connection(snapshot, read_only=True) as db:
             check_snapshot_integrity(db)
@@ -328,20 +268,32 @@ def stage(source: Path, target: Path, *, publish: bool) -> None:
                 if restored_metadata != expected_metadata:
                     raise ValueError("Restored SQLite metadata differs from manifest")
             if publish:
+                _check_references(db, fetches)
                 _compress_snapshot(snapshot, staged / FULL_SNAPSHOT_FILENAME)
-                _write_manifest(staged, db, metadata)
+                _write_manifest(staged, snapshot, db, metadata)
         if publish:
-            with snapshot_connection(snapshot, foreign_keys=False) as db:
-                compact(db)
             (staged / ".nojekyll").touch()
             total = sum(
                 path.stat().st_size for path in staged.rglob("*") if path.is_file()
             )
             if total > PAGES_MAX_BYTES:
                 raise ValueError(
-                    f"Pages artifact above the site limit: {total:,} bytes"
+                    f"Pages artifact above the site limit: {total:,} bytes "
+                    f"({total - PAGES_MAX_BYTES:,} bytes over budget)"
                 )
         staged.rename(target)
+    return total
+
+
+def report_pages_usage(size: int, summary: Path | None = None) -> None:
+    message = (
+        f"Pages uses {size:,} of {PAGES_MAX_BYTES:,} bytes "
+        f"({PAGES_MAX_BYTES - size:,} bytes remaining)."
+    )
+    print(f"::warning::{message}" if size * 10 >= PAGES_MAX_BYTES * 9 else message)
+    if summary is not None:
+        with summary.open("a", encoding="utf-8") as output:
+            output.write(f"## Pages size\n\n{message}\n")
 
 
 if __name__ == "__main__":
@@ -350,4 +302,7 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
     args = parser.parse_args()
-    stage(args.source, args.target, publish=args.command == "prepare")
+    size = stage(args.source, args.target, publish=args.command == "prepare")
+    if size is not None:
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        report_pages_usage(size, Path(summary) if summary else None)
