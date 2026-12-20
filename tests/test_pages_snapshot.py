@@ -1,17 +1,20 @@
 import gzip
 import hashlib
+import io
 import json
 import sqlite3
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from src.sqlite_store import GUESSES_FILENAME
 from tools.pages_snapshot import (
     FULL_SNAPSHOT_FILENAME,
     MANIFEST_FILENAME,
     SNAPSHOT_FILENAME,
+    report_pages_usage,
     stage,
 )
 from tools.snapshot_health import PLATFORM_BUILDERS
@@ -181,40 +184,8 @@ class PagesSnapshotTest(unittest.TestCase):
         self.assertEqual(gzip.decompress(packed), original)
         self.assertEqual(raw.read_bytes(), original)
         self.assertFalse((pages / "contract-report.json").exists())
-        with closing(sqlite3.connect(pages / SNAPSHOT_FILENAME)) as db:
-            for query, expected in (
-                ("SELECT id FROM upstream_fetches ORDER BY id", [(1,), (5,)]),
-                (
-                    "SELECT key FROM metadata ORDER BY key",
-                    [
-                        ("catalog_exam_unavailable_semester_ids",),
-                        ("curriculum_unavailable_semester_ids",),
-                        ("generated_at",),
-                        ("legacy",),
-                        ("schema_version",),
-                    ],
-                ),
-                ("SELECT fetch_id FROM jw_lessons", [(1,)]),
-                (
-                    "SELECT id FROM young_mobile_item_end_list_result_records",
-                    [("ordinary",)],
-                ),
-            ):
-                self.assertEqual(db.execute(query).fetchall(), expected, query)
-            with self.assertRaises(sqlite3.OperationalError):
-                db.execute("SELECT * FROM catalog_teach_course_infos_desc")
-            with self.assertRaises(sqlite3.OperationalError):
-                db.execute("SELECT * FROM jw_catalog_lesson_infos")
-            for table in (
-                "young_event_payloads",
-                "young_student_series_items",
-                "young_student_title_history",
-            ):
-                self.assertIsNone(
-                    db.execute(
-                        "SELECT name FROM sqlite_schema WHERE name=?", (table,)
-                    ).fetchone()
-                )
+        self.assertFalse((pages / SNAPSHOT_FILENAME).exists())
+        self.assertTrue((pages / ".nojekyll").is_file())
         for source, target in ((pages, restored), (build, legacy)):
             stage(source, target, publish=False)
             self.assertEqual((target / SNAPSHOT_FILENAME).read_bytes(), original)
@@ -242,6 +213,8 @@ class PagesSnapshotTest(unittest.TestCase):
     def test_rejects_a_modern_publication_missing_its_complete_archive(self) -> None:
         stage(self.build, self.pages, publish=True)
         (self.pages / FULL_SNAPSHOT_FILENAME).unlink()
+        # Old Pages artifacts can contain a reduced database beside the gzip.
+        (self.pages / SNAPSHOT_FILENAME).write_bytes(self.raw.read_bytes())
         restored = self.root / "restored"
         with self.assertRaisesRegex(ValueError, "requires the complete gzip archive"):
             stage(self.pages, restored, publish=False)
@@ -319,29 +292,58 @@ class PagesSnapshotTest(unittest.TestCase):
         self.assertFalse(self.pages.exists())
         self.assertEqual(self.raw.read_bytes(), original)
 
-    def test_rejects_legacy_rows_with_omitted_fetch_provenance(self) -> None:
+    def test_budget_counts_only_published_files_including_nested_assets(self):
+        assets = {
+            GUESSES_FILENAME: b"separate guesses",
+            "feed_source.json": b"[]",
+            "imgs/rooms/a.png": b"map",
+        }
+        for name, data in assets.items():
+            path = self.build / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        # The uncompressed input alone would exhaust this budget.
+        with patch("tools.pages_snapshot.PAGES_MAX_BYTES", self.raw.stat().st_size):
+            size = stage(self.build, self.pages, publish=True)
+        for name, data in assets.items():
+            self.assertEqual((self.pages / name).read_bytes(), data)
+        total = sum(p.stat().st_size for p in self.pages.rglob("*") if p.is_file())
+        self.assertEqual(size, total)
+
+        with patch("tools.pages_snapshot.PAGES_MAX_BYTES", total):
+            stage(self.build, self.root / "at-limit", publish=True)
+            (self.build / "imgs/rooms/b.png").write_bytes(b"x")
+            rejected = self.root / "rejected"
+            with self.assertRaisesRegex(ValueError, "above the site limit"):
+                stage(self.build, rejected, publish=True)
+            self.assertFalse(rejected.exists())
+
+    def test_pages_usage_warns_at_ninety_percent(self):
+        summary = self.root / "summary.md"
+        summary.write_text("Collector results\n")
+        with patch("tools.pages_snapshot.PAGES_MAX_BYTES", 1_000):
+            for size, warning in ((899, False), (900, True), (1_000, True)):
+                with self.subTest(size=size), redirect_stdout(io.StringIO()) as output:
+                    report_pages_usage(size, summary)
+                    self.assertIn(f"{1_000 - size} bytes remaining", output.getvalue())
+                    self.assertEqual("::warning::" in output.getvalue(), warning)
+        report = summary.read_text()
+        self.assertTrue(report.startswith("Collector results\n"))
+        self.assertIn("900 of 1,000 bytes (100 bytes remaining)", report)
+        self.assertNotIn("::warning::", report)
+
+    def test_rejects_missing_fetch_even_without_a_declared_foreign_key(self):
         with closing(sqlite3.connect(self.raw)) as db, db:
-            db.execute("INSERT INTO jw_lessons VALUES (2)")
-        original = self.raw.read_bytes()
-        with self.assertRaisesRegex(
-            ValueError, "jw_lessons contains a missing fetch reference"
-        ):
+            db.execute("INSERT INTO jw_catalog_lesson_infos VALUES (999)")
+        with self.assertRaisesRegex(ValueError, "missing fetch reference"):
             stage(self.build, self.pages, publish=True)
         self.assertFalse(self.pages.exists())
-        self.assertEqual(self.raw.read_bytes(), original)
 
-    def test_rejects_empty_legacy_table_referencing_an_omitted_table(self) -> None:
+    def test_rejects_broken_foreign_keys_in_the_full_snapshot(self):
         with closing(sqlite3.connect(self.raw)) as db, db:
-            db.executescript("""
-                CREATE TABLE catalog_teach_course_infos(id INTEGER PRIMARY KEY);
-                CREATE TABLE legacy_course_links(
-                    course_id INTEGER REFERENCES catalog_teach_course_infos(id)
-                );
-            """)
+            db.execute("INSERT INTO jw_lessons VALUES (999)")
         original = self.raw.read_bytes()
-        with self.assertRaisesRegex(
-            ValueError, "legacy_course_links references omitted table"
-        ):
+        with self.assertRaisesRegex(ValueError, "foreign key"):
             stage(self.build, self.pages, publish=True)
         self.assertFalse(self.pages.exists())
         self.assertEqual(self.raw.read_bytes(), original)
