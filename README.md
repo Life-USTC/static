@@ -14,7 +14,9 @@ GitHub Pages，由 [Static Import Bridge](https://github.com/Life-USTC/static-im
 | `build-status.json` | 各采集器本次结果、最近一次成功时间及沿用旧课表的学期 |
 | `life-ustc-static-guesses.sqlite` | 无法直接从上游键出的推断关系 |
 | `schemas/upstream/*.expected.schema.json` | 从 Pydantic 生成的上游契约 |
-| `bus_data*.json` / `geo_data.json` / `building_img_rules.json` / `feed_source.json` / `imgs/` | 校车、地理、建筑图规则、订阅源元数据与图片 |
+| `bus_calendar_v1.json` | 合肥班车运行日历、分线路来源及班次，按上海日期查询 |
+| `bus_data_v3.json` | 兼容旧客户端，每个日期类型取从构建日开始最近一次的安排 |
+| `geo_data.json` / `building_img_rules.json` / `feed_source.json` / `imgs/` | 地理、建筑图规则、订阅源元数据与图片 |
 | `room_maps.json` / `imgs/rooms/` | 由 `room_map_annotations.json` 生成的、按房间高亮的楼层图 |
 
 Pages 已停止提供旧的精简版 `/life-ustc-static.sqlite`。原来直接下载该文件的脚本请改读
@@ -36,6 +38,18 @@ manifest 记录实际发布的压缩包及解压后的快照校验值。
 构建时生成完整楼层图，保留周边位置供定位。
 
 更新源图时需同步检查房间编号、边界坐标和图片尺寸。
+
+## 更新班车
+
+在 [线路表](tools/bus_timetables.py) 中保留旧表并补上截止日期，为新表填写学校原文、起止日和分日班次。
+时刻按站序排列，`-` 表示没有公布时间。校园班车到达时间沿用历史估算，站点坐标用于示意图。
+在 [日历生成器](tools/bus_data_gen.py) 维护学期、寒暑假、调休和节假日，更新发布标识和参考日期。
+运行 `uv run python -m tools.bus_data_gen` 并核对两份产物及边界测试。
+站点构建按上海当天生成兼容文件，`slotDates` 标明各类型实际对应的日期。跨日查询以运行日历为准。
+
+日历的起止日均包含当天。`windows` 逐段指定每张表用自然星期、指定日型或停运，
+`tables` 提供来源、乘车点及加班车标识。没有覆盖的日期表示尚无已核实的安排。
+发布日历后，管理员在服务端核对变更并确认导入。修订已发布的班次应使用新发布标识。
 
 ## 维护订阅源
 
