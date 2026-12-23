@@ -56,14 +56,6 @@ class ContentItem:
     resources: tuple[ResourceLink, ...] = field(default_factory=tuple)
 
 
-def content_id_of(url: str) -> str | None:
-    return decide_sync("blackboard.content_id", {"url": url})
-
-
-def course_id_of(url: str) -> str | None:
-    return decide_sync("blackboard.course_id", {"url": url})
-
-
 def is_login_url(url: str) -> bool:
     return decide_sync("blackboard.is_login_url", {"url": url})
 
