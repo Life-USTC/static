@@ -4,6 +4,7 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from types import NoneType, UnionType
 from typing import TYPE_CHECKING, Any, TypeIs, Union, cast, get_args, get_origin
@@ -108,9 +109,27 @@ def _is_model_annotation(annotation: object) -> TypeIs[type[BaseModel]]:
     return isinstance(annotation, type) and issubclass(annotation, BaseModel)
 
 
-def _field_external_name(field_name: str, field: object) -> str:
-    alias = getattr(field, "alias", None)
-    return alias or field_name
+@lru_cache(maxsize=256)
+def _model_fields(
+    model: type[BaseModel],
+) -> tuple[
+    tuple[tuple[str, str, ColumnSpec], ...],
+    tuple[tuple[str, str, object, bool], ...],
+]:
+    """Classify model fields once for schema registration and row insertion."""
+    scalar_fields = []
+    nested_fields = []
+    for name, field in model.model_fields.items():
+        external_name = field.alias or name
+        annotation = field.annotation
+        item = _list_item_annotation(annotation)
+        if item is not None:
+            nested_fields.append((name, external_name, item, True))
+        elif _is_model_annotation(annotation):
+            nested_fields.append((name, external_name, annotation, False))
+        else:
+            scalar_fields.append((name, external_name, _column_type(annotation)))
+    return tuple(scalar_fields), tuple(nested_fields)
 
 
 def _scalar_value(value: object) -> object:
@@ -510,33 +529,17 @@ class SQLiteModelStore:
         scalar_columns = dict(base_columns)
         if issubclass(model_type, UpstreamSnapshotModel):
             scalar_columns["payload_json"] = REQUIRED_TEXT
-        nested_items: list[tuple[str, object, bool]] = []
-        include_nested = model_type not in model_stack
-
-        for field_name, field in model_type.model_fields.items():
-            external_name = _field_external_name(field_name, field)
-            annotation = field.annotation
-            list_item = _list_item_annotation(annotation)
-
-            if list_item is not None:
-                if include_nested:
-                    nested_items.append((external_name, list_item, True))
-                continue
-
-            if _is_model_annotation(annotation):
-                if include_nested:
-                    nested_items.append((external_name, annotation, False))
-                continue
-
-            scalar_columns[external_name] = _column_type(annotation)
+        scalar_fields, nested_fields = _model_fields(model_type)
+        for _, external_name, column_type in scalar_fields:
+            scalar_columns[external_name] = column_type
 
         self._ensure_table(table_name, scalar_columns)
 
-        if not include_nested:
+        if model_type in model_stack:
             return
 
         next_stack = (*model_stack, model_type)
-        for field_name, annotation, is_list in nested_items:
+        for _, external_name, annotation, is_list in nested_fields:
             child_base_columns = {
                 "fetch_id": REQUIRED_INT,
                 "parent_store_id": REQUIRED_INT,
@@ -544,7 +547,7 @@ class SQLiteModelStore:
             if is_list:
                 child_base_columns["position"] = REQUIRED_INT
             self._ensure_annotation_schema(
-                f"{table_name}_{field_name}",
+                f"{table_name}_{external_name}",
                 annotation,
                 base_columns=child_base_columns,
                 model_stack=next_stack,
@@ -619,30 +622,18 @@ class SQLiteModelStore:
             )
             scalar_values[key] = _scalar_value(value)
 
-        nested_items: list[tuple[str, object, object]] = []
-        for field_name, field in model.__class__.model_fields.items():
-            external_name = _field_external_name(field_name, field)
-            annotation = field.annotation
-            value = getattr(model, field_name)
-            list_item = _list_item_annotation(annotation)
-
-            if list_item is not None:
-                nested_items.append((external_name, list_item, value))
-                continue
-
-            if _is_model_annotation(annotation):
-                nested_items.append((external_name, annotation, value))
-                continue
-
-            scalar_columns[external_name] = _column_type(annotation)
-            scalar_values[external_name] = _scalar_value(value)
+        scalar_fields, nested_fields = _model_fields(type(model))
+        for field_name, external_name, column_type in scalar_fields:
+            scalar_columns[external_name] = column_type
+            scalar_values[external_name] = _scalar_value(getattr(model, field_name))
 
         store_id = self._insert_row(table_name, scalar_columns, scalar_values)
 
-        for field_name, annotation, value in nested_items:
+        for field_name, external_name, annotation, _ in nested_fields:
+            value = getattr(model, field_name)
             if value is None:
                 continue
-            child_table_name = f"{table_name}_{field_name}"
+            child_table_name = f"{table_name}_{external_name}"
             self._insert_nested(
                 child_table_name,
                 value,
