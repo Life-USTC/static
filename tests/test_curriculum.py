@@ -244,6 +244,7 @@ class _Upstream:
         self.jw_id = jw_id
         self.schedule_posts = []
         self.exam_error = None
+        self.exam_timeouts = []
         self.schedule_error = None
         self.catalog_gets = []
 
@@ -264,6 +265,7 @@ class _Upstream:
                     else _lesson_response(self.catalog_id).model_dump()
                 )
             case "/api/teach/exam/list/201":
+                self.exam_timeouts.append(request.extensions["timeout"]["read"])
                 if self.exam_error:
                     raise self.exam_error
                 result = []
@@ -512,6 +514,7 @@ class CurriculumPublicationTest(unittest.IsolatedAsyncioTestCase):
                 "/api/teach/lesson/list-for-teach/201", upstream.catalog_gets
             )
             self.assertIn("/api/teach/exam/list/201", upstream.catalog_gets)
+            self.assertEqual(upstream.exam_timeouts, [120, 120])
             self.assertEqual(upstream.schedule_posts, [])
             self.assertEqual(
                 read_metadata(store)["curriculum_fetch_status"], "complete"
