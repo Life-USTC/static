@@ -25,6 +25,17 @@ class CollectorCompletenessTest(unittest.TestCase):
             self.assertEqual(incomplete_collectors(root), ["jw"])
             self.assertEqual(incomplete_collectors(root, "young"), [])
 
+    def test_flat_artifact_only_satisfies_the_selected_platform(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status = root / "build-status.json"
+            status.write_text(json.dumps({"builders": {"jw": {"status": "ok"}}}))
+            self.assertEqual(incomplete_collectors(root, "jw"), [])
+            self.assertTrue(incomplete_collectors(root, "young"))
+            self.assertEqual(len(incomplete_collectors(root)), len(PLATFORM_BUILDERS))
+            status.write_text(json.dumps({"builders": {"jw": {"status": "failed"}}}))
+            self.assertEqual(incomplete_collectors(root, "jw"), ["jw"])
+
     def test_missing_and_malformed_results_fail_closed(self):
         for payload in (
             None,

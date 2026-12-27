@@ -93,6 +93,9 @@ def incomplete_collectors(directory: Path, platform: str = "all") -> list[str]:
     failures = []
     for name, expected in platforms.items():
         path = directory / f"collector-status-{name}" / "build-status.json"
+        # download-artifact extracts a single match directly into the target.
+        if platform != "all" and not path.parent.exists():
+            path = directory / "build-status.json"
         try:
             builders = json.loads(path.read_text(encoding="utf-8"))["builders"]
             if not isinstance(builders, dict) or set(builders) != set(expected):

@@ -586,6 +586,28 @@ class YoungLoginTest(unittest.IsolatedAsyncioTestCase):
         assert result.names is not None
         self.assertEqual(result.names.names, {"one": "Same name"})
 
+    async def test_exchange_timeout_starts_a_new_cas_flow(self):
+        attempts = 0
+
+        def response(request):
+            nonlocal attempts
+            if request.url.host == "id.ustc.edu.cn":
+                attempts += 1
+            if request.url.path == self.exchange:
+                if attempts == 1:
+                    raise httpx.ReadTimeout("exchange")
+                return self.token_response(request)
+            if request.url.host == "young.ustc.edu.cn":
+                self.assertNotIn("candidate", request.headers.get("cookie", ""))
+            return self.cas_response(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            client.cookies.set("CASTGC", "authenticated", domain="id.ustc.edu.cn")
+            self.assertTrue(
+                await _prepare_young_session(RequestSession(client=client, page=None))
+            )
+        self.assertEqual(attempts, 2)
+
     async def test_exchange_redirect_fails_without_fallback(self):
         def response(request):
             if request.url.path == self.exchange:

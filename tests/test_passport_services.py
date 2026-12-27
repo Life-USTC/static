@@ -6,6 +6,7 @@ from unittest.mock import patch
 import httpx
 
 from src.http import RequestSession
+from src.platforms.jw import _get_jw_user_id
 from src.platforms.passport import (
     USTCSession,
     _create_request_http_client,
@@ -130,6 +131,32 @@ class PassportServicesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 client.cookies.get("JW_SESSION", domain="jw.ustc.edu.cn"), "test"
             )
+
+    async def test_jw_inline_selection_widget_requires_unique_identity(self):
+        widget = (
+            '<script>$(".open-turns").getOpenTurn({ bizTypeId: 2, studentId: 123, '
+            'url: {fetchOpenTurns: "/ws/for-std/course-select/open-turns"} });</script>'
+        )
+        self.passport.catalog_login = False
+        for html in (widget, widget * 2, "studentId: 123,", ""):
+
+            def handler(request, html=html):
+                if request.url.path == "/ucas-sso/login":
+                    return httpx.Response(302, headers={"location": "/home"})
+                return httpx.Response(200, text=html)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                session = RequestSession(client=client, page=None)
+                if html == widget:
+                    await self.passport._after_login(session)
+                    self.assertEqual(await _get_jw_user_id(session), "123")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "JW rejected"):
+                        await self.passport._after_login(session)
+                    with self.assertRaisesRegex(ValueError, "not authenticated"):
+                        await _get_jw_user_id(session)
 
     async def test_catalog_fails_without_a_valid_http_session(self) -> None:
         def insecure_redirect(request: httpx.Request) -> httpx.Response:

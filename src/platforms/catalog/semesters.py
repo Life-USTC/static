@@ -47,6 +47,9 @@ from src.upstream_contracts import (
 LOGGER = logging.getLogger(__name__)
 CATALOG_EXAM_TIMEOUT_MS = 60_000
 CATALOG_FETCH_CONCURRENCY = 3
+# Historical receipts can expire together. Space starts even when old terms
+# return empty lists immediately, while allowing slow responses to overlap.
+SEMESTER_REQUEST_INTERVAL_SECONDS = 4
 CATALOG_COURSE_TABLE = f"{CATALOG_LESSONS}_course"
 
 
@@ -352,7 +355,12 @@ async def _collect_semesters[T](
     description: str,
 ) -> list[T]:
     LOGGER.info("%s: %d semester(s)", description, len(semesters))
-    return await fetch_in_batches(collect, semesters, CATALOG_FETCH_CONCURRENCY, 0)
+    return await fetch_in_batches(
+        collect,
+        semesters,
+        CATALOG_FETCH_CONCURRENCY,
+        SEMESTER_REQUEST_INTERVAL_SECONDS * CATALOG_FETCH_CONCURRENCY,
+    )
 
 
 async def refresh_catalog_curriculum(

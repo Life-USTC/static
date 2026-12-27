@@ -360,7 +360,9 @@ async def _young_http_token(session: RequestSession, host: str) -> str | None:
             if response.status_code != 200:
                 return None
             token = await decide("young.session_token", {"payload": response.json()})
-    except (httpx.RequestError, httpx.InvalidURL, TimeoutError, ValueError) as error:
+    except (TimeoutError, httpx.TimeoutException):
+        raise
+    except (httpx.RequestError, httpx.InvalidURL, ValueError) as error:
         logger.info("Young HTTP sign-in interrupted: %s", type(error).__name__)
     finally:
         if token is None:
@@ -373,7 +375,13 @@ async def _prepare_young_session(session: RequestSession) -> bool:
     controls = await decide("young.browser")
     signup = await resource_url("young.signup")
     started = monotonic()
-    token = await _young_http_token(session, httpx.URL(signup).host)
+    host = httpx.URL(signup).host
+    try:
+        token = await _young_http_token(session, host)
+    except (TimeoutError, httpx.TimeoutException):
+        # Restart CAS after cookie rollback. Never replay a one-use ticket.
+        logger.info("Young HTTP sign-in timed out, requesting a fresh ticket")
+        token = await _young_http_token(session, host)
     if token is None:
         raise RuntimeError("Young rejected the portal identity")
     logger.info("Young sign-in completed over HTTP in %.1fs", monotonic() - started)

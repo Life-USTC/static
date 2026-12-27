@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 from contextlib import AsyncExitStack
 from http.cookiejar import Cookie, DefaultCookiePolicy
 from time import monotonic
@@ -142,6 +143,18 @@ async def _catalog_service_http(client: httpx.AsyncClient) -> bool:
     return authenticated
 
 
+def jw_inline_user_id(url: str, html: str) -> str | None:
+    """New JW pages initialize the selection widget without an ID redirect."""
+    if url != "https://jw.ustc.edu.cn/for-std/course-select":
+        return None
+    matches = re.findall(
+        r"""\.getOpenTurn\(\s*\{\s*bizTypeId:\s*[0-9]+,\s*studentId:\s*([0-9]+),"""
+        r"""\s*url:\s*\{\s*fetchOpenTurns:\s*["']/ws/for-std/course-select/open-turns["']""",
+        html,
+    )
+    return matches[0] if len(matches) == 1 else None
+
+
 async def _jw_service_http(client: httpx.AsyncClient) -> bool:
     host = (await decide("passport.browser"))["jw_host"]
 
@@ -154,6 +167,12 @@ async def _jw_service_http(client: httpx.AsyncClient) -> bool:
             "passport.jw_callback",
             {"status": response.status_code, "url": _callback_url(response.url)},
         )
+        if (
+            operation == "jw.course_select"
+            and result == "course_select"
+            and jw_inline_user_id(_callback_url(response.url), response.text)
+        ):
+            return "complete"
         if result != "complete":
             logging.getLogger(__name__).info(
                 "JW callback %s received %s after %d redirects (service=%s, result=%s)",
