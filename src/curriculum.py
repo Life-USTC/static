@@ -4,7 +4,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from urllib.parse import parse_qsl
 
 import httpx
@@ -22,7 +22,6 @@ from src.upstream_contracts import (
 
 LOGGER = logging.getLogger(__name__)
 JW_SCHEDULE_CHUNK_SIZE = 100
-ENDED_SEMESTER_CACHE_MAX_AGE = timedelta(days=30)
 UPSTREAM_UNAVAILABLE = (
     httpx.TimeoutException,
     httpx.NetworkError,
@@ -38,16 +37,15 @@ class SemesterFetch:
     fetched_at: str
     chunk_index: int | None
 
-    def is_fresh(self, now: datetime) -> bool:
-        return within_cache_age(self.fetched_at, now)
+    def has_valid_timestamp(self, now: datetime) -> bool:
+        return valid_fetch_time(self.fetched_at, now)
 
 
-def within_cache_age(timestamp: str, now: datetime) -> bool:
+def valid_fetch_time(timestamp: str, now: datetime) -> bool:
     try:
-        age = now - datetime.fromisoformat(timestamp)
+        return datetime.fromisoformat(timestamp) <= now
     except (TypeError, ValueError):
         return False
-    return timedelta(0) <= age < ENDED_SEMESTER_CACHE_MAX_AGE
 
 
 def semester_fetches(

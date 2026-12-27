@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary
 from sqlalchemy import Column, ForeignKey, Integer, Text, func, literal, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from src.batch import fetch_in_batches, refresh_due
+from src.batch import fetch_in_batches
 from src.curriculum import (
     JW_SCHEDULE_CHUNK_SIZE,
     UPSTREAM_UNAVAILABLE,
@@ -22,7 +22,7 @@ from src.curriculum import (
     semester_fetches,
     semester_id_list,
     unavailable_error,
-    within_cache_age,
+    valid_fetch_time,
 )
 from src.http import RequestSession
 from src.models.api.jw_for_std_lesson_search_semester import FieldPage, RoomType
@@ -561,15 +561,15 @@ def _schedule_complete(
     return expected is not None and complete_jw_chunks(receipts, expected)
 
 
-def _schedule_fresh(
+def _schedule_reusable(
     metadata: Mapping[str, str], term: str, receipts: list[SemesterFetch], now: datetime
 ) -> bool:
     if not _schedule_complete(metadata, term, receipts):
         return False
     if receipts:
-        return all(item.is_fresh(now) for item in receipts)
+        return all(item.has_valid_timestamp(now) for item in receipts)
     timestamp = metadata.get(f"jw_schedule_fetched_at_{term}")
-    return timestamp is not None and within_cache_age(timestamp, now)
+    return timestamp is not None and valid_fetch_time(timestamp, now)
 
 
 def _lesson_ids_for_term(rows: list[dict[str, Any]], term: str) -> list[int]:
@@ -705,17 +705,15 @@ async def refresh_jw(
         profile = json.loads(metadata.get(f"jw_catalog_semester_{term}", "{}"))
         last_profile = profile.get("fetched_at")
         ended = profile.get("ended", _ended_by_name(name, now))
-        profiles_due = not last_profile or (
-            last_profile[:10] != now.date().isoformat()
-            and (
-                not ended
-                or refresh_due(f"jw_catalog_semester_{term}", last_profile, now)
-            )
+        profiles_due = (
+            verify_upstream_contract
+            or not valid_fetch_time(last_profile, now)
+            or (not ended and last_profile[:10] != now.date().isoformat())
         )
         schedule_due = (
             verify_upstream_contract
             or not ended
-            or not _schedule_fresh(metadata, term, previous.get(term, []), now)
+            or not _schedule_reusable(metadata, term, previous.get(term, []), now)
         )
         if profiles_due or schedule_due:
             requests.append(_SemesterRequest(term, name, profiles_due, schedule_due))

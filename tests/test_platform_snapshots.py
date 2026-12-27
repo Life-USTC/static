@@ -27,7 +27,7 @@ from src.sqlite_store import (
     SQLiteModelStore,
     SQLiteNumeric,
 )
-from src.upstream_contracts import CATALOG_SEMESTERS, JW_SCHEDULES
+from src.upstream_contracts import CATALOG_EXAMS, CATALOG_SEMESTERS, JW_SCHEDULES
 from tests.test_curriculum import LESSON_ID, TERM, _Upstream
 from tools.platform_snapshots import (
     PLATFORMS,
@@ -35,6 +35,7 @@ from tools.platform_snapshots import (
     _import_jw,
     extract,
     merge,
+    restore_missing_exams,
     write_result,
 )
 from tools.snapshot_health import PLATFORM_BUILDERS
@@ -227,6 +228,33 @@ class PlatformSnapshotTest(unittest.IsolatedAsyncioTestCase):
             (build / "blackboard-cache.json").read_text(encoding="utf-8")
         )
         self.assertEqual(cache[BLACKBOARD_URL]["etag"], etag)
+
+    async def test_restore_only_failed_exams_for_matching_ended_terms(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            await self._prepare_parts(root)
+            previous = root / "collect-catalog" / SNAPSHOT_FILENAME
+            current = root / "current.sqlite"
+            shutil.copyfile(previous, current)
+            self.assertEqual(restore_missing_exams(previous, current), set())
+            with closing(sqlite3.connect(current)) as db:
+                db.execute(
+                    "UPDATE upstream_fetches SET ok=0 WHERE source=?", (CATALOG_EXAMS,)
+                )
+                db.execute(f'UPDATE {CATALOG_SEMESTERS} SET "end"="2099-01-01"')
+                db.commit()
+                self.assertEqual(restore_missing_exams(previous, current), set())
+                db.execute(f'UPDATE {CATALOG_SEMESTERS} SET "end"="2021-07-01"')
+                db.commit()
+                self.assertEqual(restore_missing_exams(previous, current), {TERM})
+                self.assertEqual(
+                    db.execute(
+                        "SELECT ok FROM upstream_fetches WHERE source=?",
+                        (CATALOG_EXAMS,),
+                    ).fetchall(),
+                    [(1,)],
+                )
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     async def test_independent_platforms_merge_without_fetch_id_collisions(self):
         root = Path(self.enterContext(TemporaryDirectory()))

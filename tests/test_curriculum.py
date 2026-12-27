@@ -12,7 +12,6 @@ import httpx
 from sqlalchemy import select
 
 from src.curriculum import (
-    ENDED_SEMESTER_CACHE_MAX_AGE,
     expected_jw_chunks_key,
     finalize_curriculum,
     read_metadata,
@@ -634,7 +633,7 @@ class CatalogCollectionTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SemesterCacheTest(unittest.TestCase):
-    def test_refreshes_unended_stale_and_missing_semesters(self):
+    def test_refreshes_unended_and_missing_semesters(self):
         historical = _semester("201", end_date=100)
         missing = _semester("401", end_date=100)
         current = _semester("461", end_date=200)
@@ -653,7 +652,7 @@ class SemesterCacheTest(unittest.TestCase):
                 expected,
             )
 
-    def test_historical_cache_age_is_independent_per_catalog_source(self):
+    def test_successful_historical_catalog_receipts_do_not_expire(self):
         now = datetime.now(UTC)
         with closing(SQLiteModelStore(":memory:")) as store:
             for source in (CATALOG_LESSONS, CATALOG_EXAMS):
@@ -673,9 +672,9 @@ class SemesterCacheTest(unittest.TestCase):
                 _cached_semester_ids(
                     store,
                     CATALOG_EXAMS,
-                    now + ENDED_SEMESTER_CACHE_MAX_AGE + timedelta(seconds=1),
+                    now + timedelta(days=3650),
                 ),
-                set(),
+                {TERM},
             )
 
 

@@ -279,6 +279,15 @@ class JwProfileSmokeTest(unittest.IsolatedAsyncioTestCase):
             patch("src.platforms.jw.fetch_jw_schedule_table_json", _mock_schedule),
         ):
             await refresh_jw(AsyncMock(), store)
+            with store.conn:
+                store.conn.execute(
+                    "UPDATE metadata SET value=json_set(value, '$.fetched_at', ?) "
+                    "WHERE key='jw_catalog_semester_461'",
+                    ("2020-02-01T00:00:00+00:00",),
+                )
+                store.conn.execute(
+                    "UPDATE upstream_fetches SET fetched_at='2020-02-01T00:00:00+00:00'"
+                )
             await refresh_jw(AsyncMock(), store)
             fetch.assert_awaited_once()
             self.assertEqual(terms.await_count, 2)

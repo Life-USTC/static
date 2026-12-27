@@ -197,14 +197,16 @@ Young 每次构建都会完整刷新进行中和已结束活动列表，并在�
 
 `uv run python main.py --course-catalog` 更新全部目录资料。可用 `--section-semester ID` 指定一个或多个学期，用 `--catalog-relationships` 只更新分组和执行计划。完整构建自动采集这些数据。[官网接口与字段](docs/school-catalog-interfaces.md)
 
-课程与教学班详情分别保存在 `catalog_teach_course_infos` 和 `catalog_teach_lesson_infos`。课程详情和培养方案每 14 天复核，摘要变化时立即刷新。教学班按学期、班号及课程 ID 校验；历史学期复用可信开课索引，名单出现分歧时回查官网。完整历史资料最多缓存 30 天，缺项每 7 天重试。
+课程与教学班详情分别保存在 `catalog_teach_course_infos` 和 `catalog_teach_lesson_infos`。课程详情和培养方案每 14 天复核，摘要变化时立即刷新。教学班按学期、班号及课程 ID 校验；历史学期复用可信开课索引，名单出现分歧时回查官网。已结束学期的完整课程表、考试安排和教学班详情不再按时间过期，保留原采集时间。失败或缺失的课程和考试记录下次补采，教学班详情缺项每 7 天重试。
+
+若最新快照缺少已结束学期的考试数据，构建会在近期成功发布的快照中查找考试覆盖完整、数据库版本一致的备份。只恢复学期 ID 和起止日期都相符的失败项，保留原采集时间。找不到备份时仍向学校补采。
 
 `catalog_teach_course_group_members` 支持按课程代码反查目录归属。`catalog_teach_program_courses` 保留每次出现的方案、模块路径、必修属性和建议学期。`catalog_teach_course_substitute_pool_list` 保留整组替代规则及方向。
 
 ## JW 补充资料
 
 JW 任务直接读取「全校开课查询」的学期列表，核对数据完整性后按学期提交。
-首次获取全部学期；活跃学期每天更新，已结束学期按 14 天分散复查。
+首次获取全部学期；活跃学期每天更新，已结束学期的完整课表和教学班资料长期复用，缺失或不完整的记录仍会补采。
 `jw_catalog_course_infos`、`jw_catalog_lesson_infos` 复用课程/教学班资料的字段格式，
 按课程 ID 去重；`jw` 子对象保留学时分项、先修关系、评分规则、授课周次、选课条件和学期日历附件等补充字段，不保存完整教师或账号对象。
 server 以 catalog 为优先来源，用 JW 补缺；来源之间的身份冲突仍会隔离。

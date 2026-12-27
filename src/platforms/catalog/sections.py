@@ -34,8 +34,6 @@ REQUEST_INTERVAL_SECONDS = 0.2
 MISSING_PROBE_LIMIT = 6
 ACTIVE_REFRESH_AGE = timedelta(hours=12)
 RECENT_TERM_REFRESH_AGE = timedelta(days=7)
-RECENT_TERM_WINDOW = timedelta(days=120)
-SETTLED_TERM_REFRESH_AGE = timedelta(days=30)
 # Both the index and the profile POST are read-only. Retry a transient failure
 # once without replaying the whole semester or retrying invalid source data.
 OPTIONS = {"timeout": 60_000, "transient_retries": 1}
@@ -330,11 +328,11 @@ async def _refresh_term(
     today = now.astimezone(TIME_ZONE).date()
     days_since_end = today - date.fromisoformat(term.end)
     ended = days_since_end > timedelta() and term.isLast is not True
-    settled = ended and days_since_end > RECENT_TERM_WINDOW
     unavailable = previous.get("lesson_index_source") in ("cached", "unavailable")
-    retry_age = RECENT_TERM_REFRESH_AGE if unavailable else SETTLED_TERM_REFRESH_AGE
     checked = _time(previous.get("lesson_index_checked_at"), now)
-    recheck = bool(previous) and (checked is None or now - checked >= retry_age)
+    recheck = bool(previous) and (
+        checked is None or (unavailable and now - checked >= RECENT_TERM_REFRESH_AGE)
+    )
     cached_signature = _signature(cached)
     if public_cached and curriculum not in (
         None,
@@ -343,29 +341,35 @@ async def _refresh_term(
     ):
         recheck = True
     use_archive = (
-        settled
+        ended
         and not explicit
         and not public_cached
         and curriculum is not None
         and not recheck
         and not unavailable
     )
-    max_age = SETTLED_TERM_REFRESH_AGE if settled else RECENT_TERM_REFRESH_AGE
-    if not ended and date.fromisoformat(term.start) <= today:
-        max_age = ACTIVE_REFRESH_AGE
-    if previous.get("lesson_infos_unavailable") or previous.get(
+    max_age = None
+    if not ended:
+        max_age = (
+            ACTIVE_REFRESH_AGE
+            if date.fromisoformat(term.start) <= today
+            else RECENT_TERM_REFRESH_AGE
+        )
+    elif previous.get("lesson_infos_unavailable") or previous.get(
         "unavailable_lesson_codes"
     ):
-        max_age = min(max_age, RECENT_TERM_REFRESH_AGE)
+        max_age = RECENT_TERM_REFRESH_AGE
     stamp = _time(previous.get("refreshed_at"), now)
     fresh_signature = (
         previous.get("lesson_signature")
-        if stamp is not None and now - stamp < max_age
+        if not explicit
+        and stamp is not None
+        and (max_age is None or now - stamp < max_age)
         else None
     )
 
     if (
-        settled
+        ended
         and not explicit
         and not recheck
         and fresh_signature == cached_signature

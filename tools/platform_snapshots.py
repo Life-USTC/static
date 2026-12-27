@@ -5,6 +5,7 @@ import gzip
 import json
 import shutil
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -48,7 +49,12 @@ from src.sqlite_store import (
     SQLiteModelStore,
     SQLiteNumeric,
 )
-from src.upstream_contracts import CATALOG_LESSONS, JW_SCHEDULES
+from src.upstream_contracts import (
+    CATALOG_EXAMS,
+    CATALOG_LESSONS,
+    CATALOG_SEMESTERS,
+    JW_SCHEDULES,
+)
 from tools.snapshot_health import (
     LAST_SUCCESS_PREFIX,
     PLATFORM_BUILDERS,
@@ -391,6 +397,71 @@ def _restore_scope(
             store.session.execute(insert(target), payload)
 
 
+def _source_schema(db, roots: tuple[str, ...]) -> MetaData:
+    schema = MetaData()
+    schema.reflect(
+        bind=db,
+        only=lambda name, _: (
+            name in {"upstream_fetches", "metadata"}
+            or any(name == root or name.startswith(root + "_") for root in roots)
+        ),
+    )
+    for table in schema.tables.values():
+        for column in table.c:
+            if isinstance(column.type, Numeric) and not isinstance(column.type, Float):
+                column.type = SQLiteNumeric()
+    return schema
+
+
+def restore_missing_exams(previous: Path, current: Path) -> set[str]:
+    """Seed only failed historical exam reads, keeping their original receipts."""
+    with (
+        closing(SQLiteModelStore(current, reset=False)) as store,
+        store.transaction(),
+        snapshot_connection(previous, read_only=True) as db,
+        Session(bind=db) as source,
+    ):
+        failed = {
+            term
+            for term, rows in semester_fetches(store, CATALOG_EXAMS).items()
+            if len(rows) == 1 and not rows[0].ok
+        }
+        if not failed:
+            return set()
+        schema = _source_schema(db, (CATALOG_EXAMS, CATALOG_SEMESTERS))
+        terms = store.table(CATALOG_SEMESTERS)
+        old = schema.tables[CATALOG_SEMESTERS]
+        now = datetime.now(UTC)
+
+        def ended(session, table):
+            return {
+                (str(row.id), row.start, row.end)
+                for row in session.execute(
+                    select(table.c.id, table.c.start, table.c.end)
+                )
+                if row.end and row.end < now.date().isoformat()
+            }
+
+        matching = ended(store.session, terms) & ended(source, old)
+        wanted = {term for term, _, _ in matching if term in failed}
+        if not wanted:
+            return set()
+        fetches = schema.tables["upstream_fetches"]
+        successful = source.scalars(
+            select(fetches.c.context)
+            .where(
+                fetches.c.source == CATALOG_EXAMS,
+                fetches.c.context.in_([f"semester_id={term}" for term in wanted]),
+            )
+            .group_by(fetches.c.context)
+            .having(func.count() == 1, func.min(fetches.c.ok) == 1)
+        )
+        recovered = {context.removeprefix("semester_id=") for context in successful}
+        if recovered:
+            _restore_scope(store, source, schema, CATALOG_EXAMS, recovered)
+        return recovered
+
+
 def _restore_curriculum(
     store: SQLiteModelStore, previous: Path, terms: set[str]
 ) -> None:
@@ -398,23 +469,7 @@ def _restore_curriculum(
         snapshot_connection(previous, read_only=True) as db,
         Session(bind=db) as source,
     ):
-        schema = MetaData()
-        schema.reflect(
-            bind=db,
-            only=lambda name, _: (
-                name in {"upstream_fetches", "metadata"}
-                or any(
-                    name == root or name.startswith(root + "_")
-                    for root in (CATALOG_LESSONS, JW_SCHEDULES)
-                )
-            ),
-        )
-        for table in schema.tables.values():
-            for column in table.c:
-                if isinstance(column.type, Numeric) and not isinstance(
-                    column.type, Float
-                ):
-                    column.type = SQLiteNumeric()
+        schema = _source_schema(db, (CATALOG_LESSONS, JW_SCHEDULES))
         for root in (CATALOG_LESSONS, JW_SCHEDULES):
             _restore_scope(store, source, schema, root, terms)
         keys = {
@@ -551,7 +606,9 @@ def _write_blackboard_cache(store: SQLiteModelStore, output: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("extract", "merge", "blackboard-cache"))
+    parser.add_argument(
+        "command", choices=("extract", "merge", "blackboard-cache", "restore-exams")
+    )
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
     parser.add_argument("--platform", choices=PLATFORMS)
@@ -561,6 +618,9 @@ def main() -> None:
         if args.platform is None:
             parser.error("extract requires --platform")
         extract(args.source, args.target, args.platform)
+    elif args.command == "restore-exams":
+        recovered = restore_missing_exams(args.source, args.target)
+        print(f"Restored {len(recovered)} historical exam semester(s)")
     elif args.command == "blackboard-cache":
         with closing(SQLiteModelStore(args.source, reset=False)) as store:
             _write_blackboard_cache(store, args.target)
