@@ -45,8 +45,7 @@ from src.upstream_contracts import (
 )
 
 LOGGER = logging.getLogger(__name__)
-# Large historical exam lists can take over a minute. Keep a single attempt
-# so even 81 slow terms at concurrency three fit the 90-minute job budget.
+# Allow time for the upstream gateway to return its own timeout response.
 CATALOG_EXAM_TIMEOUT_MS = 120_000
 CATALOG_FETCH_CONCURRENCY = 3
 # Historical receipts can expire together. Space starts even when old terms
@@ -261,6 +260,7 @@ async def _store_catalog_exams(
     store: SQLiteModelStore,
     contracts: ObservedContractCollector,
     semester_id: str,
+    transient_retries: int = 0,
 ) -> None:
     url = await resource_url("catalog.exams", {"semester": semester_id})
     context = {"semester_id": semester_id}
@@ -269,7 +269,7 @@ async def _store_catalog_exams(
             session=session,
             semester_id=semester_id,
             timeout=CATALOG_EXAM_TIMEOUT_MS,
-            transient_retries=0,
+            transient_retries=transient_retries,
         )
     except UPSTREAM_UNAVAILABLE as error:
         message = unavailable_error(error)
@@ -413,9 +413,25 @@ async def refresh_catalog_curriculum(
             keep_previous=completed_fetch(old_lessons.get(semester.id, ())),
         )
 
+    # Give previously unavailable terms one extra attempt during incremental
+    # recovery. Never double the time budget of a cold or bulk refresh.
+    retry_exams = (
+        {
+            term
+            for term, receipts in semester_fetches(store, CATALOG_EXAMS).items()
+            if any(not receipt.ok for receipt in receipts)
+        }
+        if len(exam_terms) <= 2 * CATALOG_FETCH_CONCURRENCY
+        else set()
+    )
+
     async def collect_exams(semester: Semester) -> None:
         await _store_catalog_exams(
-            session=session, store=store, contracts=contracts, semester_id=semester.id
+            session=session,
+            store=store,
+            contracts=contracts,
+            semester_id=semester.id,
+            transient_retries=int(semester.id in retry_exams),
         )
 
     lesson_results = await _collect_semesters(
