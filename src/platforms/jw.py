@@ -28,6 +28,7 @@ from src.http import RequestSession
 from src.models.api.jw_for_std_lesson_search_semester import FieldPage, RoomType
 from src.models.api.jw_ws_schedule_table_datum import JwWsScheduleTableDatumResponse
 from src.observed_contracts import ObservedContractCollector
+from src.platforms.passport import jw_inline_user_id
 from src.school_core import decide, request, request_json, resource_url
 from src.sqlite_store import SQLiteModelStore
 from src.upstream_contracts import JW_SCHEDULES
@@ -41,7 +42,12 @@ async def _get_jw_user_id(session: RequestSession) -> str:
 
     response = await request(session, "jw.course_select")
     landing = urlsplit(response.url)._replace(query="", fragment="").geturl()
-    user_id = await decide("jw.user_id", {"url": landing})
+    if landing == await resource_url("jw.course_select"):
+        user_id = jw_inline_user_id(landing, await response.text())
+        if not user_id:
+            raise ValueError("JW session is not authenticated")
+    else:
+        user_id = await decide("jw.user_id", {"url": landing})
     _jw_user_id_cache[session] = user_id
     return user_id
 

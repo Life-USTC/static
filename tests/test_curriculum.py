@@ -596,6 +596,14 @@ class CatalogCollectionTest(unittest.IsolatedAsyncioTestCase):
                 semester_id=TERM,
             )
 
+    @patch("src.batch.asyncio.sleep", new_callable=AsyncMock)
+    async def test_fast_semester_responses_still_space_request_starts(self, sleep):
+        terms = [_semester("201"), _semester("202"), _semester("203")]
+        await _collect_semesters(terms, AsyncMock(), description="test")
+        self.assertEqual(sleep.await_count, 3)
+        self.assertGreater(sleep.await_args_list[1].args[0], 3)
+
+    @patch("src.platforms.catalog.semesters.SEMESTER_REQUEST_INTERVAL_SECONDS", 0)
     async def test_fatal_collection_cancels_requests_before_rollback(self):
         started = asyncio.Event()
         cancelled = asyncio.Event()
