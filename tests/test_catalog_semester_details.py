@@ -162,7 +162,7 @@ class SectionRefreshTest(unittest.IsolatedAsyncioTestCase):
         ).fetchone()[0]
         return json.loads(value)
 
-    async def test_settled_archive_profile_and_live_expiry(self):
+    async def test_ended_archive_only_refreshes_on_explicit_request(self):
         self.seed_curriculum()
         await self.refresh()
         self.assertEqual(self.gets, [ACTIVE])
@@ -174,8 +174,10 @@ class SectionRefreshTest(unittest.IsolatedAsyncioTestCase):
         self.clock.now.return_value += timedelta(days=29)
         await self.refresh()
         self.assertNotIn(OLD, self.gets)
-        self.clock.now.return_value += timedelta(days=1)
+        self.clock.now.return_value += timedelta(days=3650)
         await self.refresh()
+        self.assertNotIn(OLD, self.gets)
+        await self.refresh(OLD)
         self.assertIn(OLD, self.gets)
         self.assertEqual(self.saved(OLD)["B"]["desc"], self.changed["B"]["desc"])
 

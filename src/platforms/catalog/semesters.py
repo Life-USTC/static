@@ -9,7 +9,6 @@ from sqlalchemy import func, or_, select
 
 from src.batch import fetch_in_batches
 from src.curriculum import (
-    ENDED_SEMESTER_CACHE_MAX_AGE,
     UPSTREAM_UNAVAILABLE,
     completed_fetch,
     semester_fetches,
@@ -177,7 +176,7 @@ def _cached_semester_ids(
     return {
         term
         for term, receipts in semester_fetches(store, source).items()
-        if completed_fetch(receipts) and receipts[0].is_fresh(now)
+        if completed_fetch(receipts) and receipts[0].has_valid_timestamp(now)
     }
 
 
@@ -466,9 +465,7 @@ async def refresh_catalog_curriculum(
             "refreshed_semester_ids": semester_id_list(refreshed),
             "cached_ended_semester_count": len(cached),
             "cached_ended_semester_ids": semester_id_list(cached),
-            "ended_semester_cache_max_age_seconds": int(
-                ENDED_SEMESTER_CACHE_MAX_AGE.total_seconds()
-            ),
+            "ended_semester_cache_max_age_seconds": "unlimited",
             "catalog_lesson_min_semester_id": 1,
             "catalog_lesson_refreshed_semester_ids": semester_id_list(refreshed),
             "catalog_lesson_failed_semester_ids": semester_id_list(failed),

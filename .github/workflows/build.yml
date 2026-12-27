@@ -74,6 +74,20 @@ jobs:
               --branch master --limit 30 --json databaseId,conclusion \
               --jq '[.[] | select(.conclusion == "success")][:10][].databaseId'
           )
+          restore_pages_cache() {
+            local manifest="$cache/unpacked/snapshot-manifest.json"
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --name github-pages --dir "$cache/pages" || return 1
+            mkdir -p "$cache/unpacked" || return 1
+            tar -xf "$cache/pages/artifact.tar" -C "$cache/unpacked" || return 1
+            rm "$cache/pages/artifact.tar" || return 1
+            if [ -f build/previous-run-id ]; then
+              jq -e --arg schema "$catalog_schema" \
+                '.snapshotSchemaVersion == $schema and .sourceAvailability.unavailableExamSemesterJwIds == []' \
+                "$manifest" >/dev/null || return 1
+            fi
+            uv run --no-dev python -m tools.pages_snapshot restore "$cache/unpacked" "$cache/restored"
+          }
           for run_id in "${run_ids[@]}"; do
             cache="$RUNNER_TEMP/cache-$run_id"
             if [ "$PLATFORM" = blackboard ]; then
@@ -103,21 +117,31 @@ jobs:
               mv "$cache/jw/life-ustc-static.sqlite" build/
               exit 0
             fi
-            if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-              --name github-pages --dir "$cache/pages" && \
-              test -f "$cache/pages/artifact.tar" && \
-              mkdir -p "$cache/unpacked" && \
-              tar -xf "$cache/pages/artifact.tar" -C "$cache/unpacked" && \
-              uv run --no-dev python -m tools.pages_snapshot restore "$cache/unpacked" "$cache/restored"; then
+            if restore_pages_cache; then
+              if [ -f build/previous-run-id ]; then
+                echo "Checking historical exam coverage from run $run_id"
+                uv run --no-dev python -m tools.platform_snapshots restore-exams \
+                  "$cache/restored/life-ustc-static.sqlite" build/life-ustc-static.sqlite
+                exit 0
+              fi
               mv "$cache/restored/life-ustc-static.sqlite" build/
               echo "Restored $PLATFORM from run $run_id"
               if [ "$PLATFORM" = catalog ]; then
                 printf '%s\n' "$run_id" > build/previous-run-id
+                # Keep the latest database. An older verified publication may
+                # still have exams lost to a failed historical refresh.
+                if jq -e '.sourceAvailability.unavailableExamSemesterJwIds | length > 0' \
+                  "$cache/unpacked/snapshot-manifest.json" >/dev/null; then
+                  catalog_schema=$(jq -r '.snapshotSchemaVersion' "$cache/unpacked/snapshot-manifest.json")
+                  continue
+                fi
               fi
               exit 0
             fi
           done
-          echo "No previous $PLATFORM cache available"
+          if [ ! -f build/previous-run-id ]; then
+            echo "No previous $PLATFORM cache available"
+          fi
       - name: Collect platform
         continue-on-error: true
         env:
