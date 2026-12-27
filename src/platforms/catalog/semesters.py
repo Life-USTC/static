@@ -45,7 +45,9 @@ from src.upstream_contracts import (
 )
 
 LOGGER = logging.getLogger(__name__)
-CATALOG_EXAM_TIMEOUT_MS = 60_000
+# Large historical exam lists can take over a minute. Keep a single attempt
+# so even 81 slow terms at concurrency three fit the 90-minute job budget.
+CATALOG_EXAM_TIMEOUT_MS = 120_000
 CATALOG_FETCH_CONCURRENCY = 3
 # Historical receipts can expire together. Space starts even when old terms
 # return empty lists immediately, while allowing slow responses to overlap.
