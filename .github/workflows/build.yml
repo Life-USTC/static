@@ -271,6 +271,16 @@ jobs:
           rm -f build/blackboard-cache.json build/jw-cache-ready
           uv run --no-dev python -m tools.pages_snapshot prepare build "$RUNNER_TEMP/static-pages"
           jq -er '"snapshot=" + ({sha256: .snapshot.sha256, generatedAt} | tojson)' "$RUNNER_TEMP/static-pages/snapshot-manifest.json" >> "$GITHUB_OUTPUT"
+      - name: Explain workflow artifacts
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ## Workflow artifacts
+
+          `github-pages` is the published static site and the only artifact consumed by the deployment.
+          The `static-*`, `collector-status-*`, and `static-collector-cache` artifacts are short-lived
+          internal handoffs used by later jobs or the next incremental build. They are not additional
+          public snapshots and do not need to be downloaded for normal verification.
+          EOF
       - name: Upload static files as artifact
         id: deployment
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1

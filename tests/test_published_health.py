@@ -44,9 +44,9 @@ class PublishedHealthTest(unittest.TestCase):
         self.builders["jw"]["lastSuccessfulAt"] = "2026-12-12T18:00:00+08:00"
         text, ok = publication_summary(self.manifest, self.status, self.now, 24)
         self.assertTrue(ok)
-        self.assertRegex(text, r"jw\s+ok\s+2026-12-12 10:00:00\s+24h 00m")
-        self.assertRegex(text, r"publication\s+complete\s+.*1h 30m")
-        self.assertIn("Retained curriculum semesters  1", text)
+        self.assertIn("| jw | ok | 2026-12-12 10:00:00 | 24h 00m |", text)
+        self.assertIn("| publication | complete | 2026-12-13 08:30:00 | 1h 30m |", text)
+        self.assertIn("- Retained curriculum semesters: **1**", text)
         later = self.now + timedelta(microseconds=1)
         text, ok = publication_summary(self.manifest, self.status, later, 24)
         self.assertFalse(ok)
@@ -63,8 +63,8 @@ class PublishedHealthTest(unittest.TestCase):
         self.scope["unavailableExamSemesterJwIds"] = [101, 102]
         text, ok = publication_summary(self.manifest, self.status, self.now, 24)
         self.assertFalse(ok)
-        self.assertRegex(text, r"young\s+failed\s+.*48h 00m\s+stale")
-        self.assertIn("exams 2", text)
+        self.assertIn("| young | failed | 2026-12-11 10:00:00 | 48h 00m  stale |", text)
+        self.assertIn("exams **2**", text)
         self.assertNotIn("private", text)
 
     def test_mixed_publications_do_not_display_collector_times(self):
@@ -92,7 +92,7 @@ class PublishedHealthTest(unittest.TestCase):
         text, ok = publication_summary(self.manifest, self.status, self.now)
         self.assertFalse(ok)
         self.assertIn("inventory", text)
-        self.assertRegex(text, r"young\s+unknown\s+unknown")
+        self.assertIn("| young | unknown | unknown | unknown |", text)
         self.assertNotIn("private", text)
 
     def test_invalid_or_future_success_is_unknown(self):
@@ -107,7 +107,7 @@ class PublishedHealthTest(unittest.TestCase):
                 self.builders["jw"]["lastSuccessfulAt"] = value
                 text, ok = publication_summary(self.manifest, self.status, self.now)
                 self.assertFalse(ok)
-                self.assertRegex(text, r"jw\s+ok\s+unknown\s+unknown")
+                self.assertIn("| jw | ok | unknown | unknown |", text)
                 self.assertNotIn("private", text)
 
     def test_malformed_publication_cannot_pass(self):

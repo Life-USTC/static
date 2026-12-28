@@ -78,7 +78,7 @@ def monitor(expected: dict | None = None) -> None:
             if healthy:
                 grace = IMPORT_SECONDS - age
             applied, matched = applied_snapshot_summary(manifest, fetch(RECEIPT))
-            report += f"\n{applied}"
+            report += f"\n\n## Server receipt\n\n{applied}"
             reason = applied.splitlines()[0] if healthy else "Publication unhealthy."
         except READ_ERRORS:
             report += f"\n{reason}"

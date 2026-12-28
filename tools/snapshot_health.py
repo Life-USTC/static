@@ -166,10 +166,17 @@ def publication_summary(
     exams = _semester_count(scope, "unavailableExamSemesterJwIds")
     retained = _semester_count(status, "retainedCurriculumSemesterJwIds")
     lines = [
-        f"Snapshot {digest}",
-        f"Unavailable semesters  curriculum {curriculum}  exams {exams}",
-        f"Retained curriculum semesters  {retained}",
-        f"{'Source':<23} {'Result':<9} {'UTC time':<21} Age",
+        "## Snapshot health",
+        "",
+        f"- Snapshot: `{digest}`",
+        f"- Publication health: **{health}**",
+        f"- Unavailable semesters: curriculum **{curriculum}**, exams **{exams}**",
+        f"- Retained curriculum semesters: **{retained}**",
+        "",
+        "### Sources",
+        "",
+        "| Source | Result | Last success (UTC) | Age |",
+        "| --- | --- | --- | --- |",
     ]
     ok = health == "complete" and not (curriculum or exams)
     if set(builders) != set(BUILDER_NAMES):
@@ -199,7 +206,7 @@ def publication_summary(
             if max_age_hours is not None and seconds > max_age_hours * 3600:
                 age += "  stale"
                 ok = False
-        lines.append(f"{name:<23} {result:<9} {timestamp:<21} {age}")
+        lines.append(f"| {name} | {result} | {timestamp} | {age} |")
     return "\n".join(lines), ok
 
 
