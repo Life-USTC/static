@@ -519,7 +519,8 @@ async def refresh_catalog_semester_details(
             (term for term in terms.values() if date.fromisoformat(term.start) > today),
             key=lambda term: (term.start, term.id),
         )
-        selected.extend(upcoming[:1])
+        # Wait until the public index exists before probing a future term.
+        selected.extend(term for term in upcoming[:1] if term.id in cached)
     if not selected:
         raise ValueError("Public semester index provided no active or cached semesters")
     active = [
