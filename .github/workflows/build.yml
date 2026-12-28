@@ -73,7 +73,8 @@ jobs:
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name github-pages --dir build/restore/pages
           mkdir -p build/restore/unpacked
           tar -xf build/restore/pages/artifact.tar -C build/restore/unpacked
-          uv run --no-dev python -m tools.pages_snapshot restore build/restore/unpacked build/life-ustc-static.sqlite
+          uv run --no-dev python -m tools.pages_snapshot restore build/restore/unpacked build/restore/restored
+          mv build/restore/restored/life-ustc-static.sqlite build/life-ustc-static.sqlite
       - name: Collect all platforms
         env:
           TZ: Asia/Shanghai
