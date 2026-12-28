@@ -29,7 +29,7 @@ def read_json(url: str | Request, *, maximum_bytes: int = 65_536) -> dict:
 def main() -> None:
     manifest_url = os.environ.get(
         "STATIC_SNAPSHOT_MANIFEST_URL",
-        "https://static.life-ustc.tiankaima.dev/snapshot-manifest.json",
+        "https://github.com/Life-USTC/static/releases/latest/download/manifest.json",
     )
     webhook_url = os.environ["STATIC_IMPORT_WEBHOOK_URL"]
     secret = os.environ["STATIC_IMPORT_WEBHOOK_SECRET"]

@@ -13,8 +13,12 @@ from src.sqlite_store import GUESSES_FILENAME
 from tools.pages_snapshot import (
     FULL_SNAPSHOT_FILENAME,
     MANIFEST_FILENAME,
+    RELEASE_MANIFEST_FILENAME,
+    RELEASE_SNAPSHOT_FILENAME,
     SNAPSHOT_FILENAME,
+    prepare_release,
     report_pages_usage,
+    restore_release,
     stage,
 )
 from tools.snapshot_health import PLATFORM_BUILDERS
@@ -199,6 +203,23 @@ class PagesSnapshotTest(unittest.TestCase):
         (pages / MANIFEST_FILENAME).write_text(json.dumps(manifest))
         with self.assertRaises(EOFError):
             stage(pages, restored, publish=False)
+        self.assertEqual((restored / SNAPSHOT_FILENAME).read_bytes(), original)
+
+    def test_release_contains_only_the_two_snapshot_files(self):
+        original = self.raw.read_bytes()
+        release = self.root / "release"
+        restored = self.root / "release-restored"
+        prepare_release(self.build, release)
+        self.assertEqual(
+            sorted(path.name for path in release.iterdir()),
+            sorted([RELEASE_MANIFEST_FILENAME, RELEASE_SNAPSHOT_FILENAME]),
+        )
+        manifest = json.loads((release / RELEASE_MANIFEST_FILENAME).read_text())
+        self.assertEqual(
+            manifest["compressedSnapshot"]["url"], RELEASE_SNAPSHOT_FILENAME
+        )
+        self.assertIn("builders", manifest)
+        restore_release(release, restored / SNAPSHOT_FILENAME)
         self.assertEqual((restored / SNAPSHOT_FILENAME).read_bytes(), original)
 
     def test_restores_historical_gzip_without_a_manifest(self) -> None:
