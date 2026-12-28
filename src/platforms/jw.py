@@ -2,7 +2,7 @@ import json
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import batched
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,6 +19,7 @@ from src.curriculum import (
     complete_jw_chunks,
     expected_jw_chunks_key,
     read_metadata,
+    refresh_due,
     semester_fetches,
     semester_id_list,
     unavailable_error,
@@ -562,14 +563,22 @@ def _schedule_complete(
 
 
 def _schedule_reusable(
-    metadata: Mapping[str, str], term: str, receipts: list[SemesterFetch], now: datetime
+    metadata: Mapping[str, str],
+    term: str,
+    receipts: list[SemesterFetch],
+    now: datetime,
+    interval: timedelta | None = None,
 ) -> bool:
     if not _schedule_complete(metadata, term, receipts):
         return False
-    if receipts:
-        return all(item.has_valid_timestamp(now) for item in receipts)
-    timestamp = metadata.get(f"jw_schedule_fetched_at_{term}")
-    return timestamp is not None and valid_fetch_time(timestamp, now)
+    timestamps = [item.fetched_at for item in receipts]
+    if not timestamps:
+        timestamps = [metadata.get(f"jw_schedule_fetched_at_{term}")]
+    return all(
+        valid_fetch_time(timestamp, now)
+        and (interval is None or not refresh_due(timestamp, now, interval))
+        for timestamp in timestamps
+    )
 
 
 def _lesson_ids_for_term(rows: list[dict[str, Any]], term: str) -> list[int]:
@@ -700,20 +709,34 @@ async def refresh_jw(
     oldest_positions = {term: index for index, term in enumerate(term_ids, 1)}
     previous = semester_fetches(store, JW_SCHEDULES)
     metadata = read_metadata(store, "jw_catalog_semester_", "jw_schedule_")
+    profiles = {
+        term: json.loads(metadata.get(f"jw_catalog_semester_{term}", "{}"))
+        for term, _ in terms
+    }
+    ended = {
+        term: profile.get("ended", _ended_by_name(name, now))
+        for (term, name), profile in ((item, profiles[item[0]]) for item in terms)
+    }
+    upcoming = [term for term, _ in terms if not ended[term]]
+    daily_ids = set(sorted(upcoming, key=lambda term: int(term))[:2])
     requests = []
     for term, name in terms:
-        profile = json.loads(metadata.get(f"jw_catalog_semester_{term}", "{}"))
+        profile = profiles[term]
         last_profile = profile.get("fetched_at")
-        ended = profile.get("ended", _ended_by_name(name, now))
+        interval = timedelta(days=1 if term in daily_ids else 7)
         profiles_due = (
             verify_upstream_contract
             or not valid_fetch_time(last_profile, now)
-            or (not ended and last_profile[:10] != now.date().isoformat())
+            or (not ended[term] and refresh_due(last_profile, now, interval))
         )
         schedule_due = (
             verify_upstream_contract
-            or not ended
-            or not _schedule_reusable(metadata, term, previous.get(term, []), now)
+            or not ended[term]
+            and not _schedule_reusable(
+                metadata, term, previous.get(term, []), now, interval
+            )
+            or ended[term]
+            and not _schedule_reusable(metadata, term, previous.get(term, []), now)
         )
         if profiles_due or schedule_due:
             requests.append(_SemesterRequest(term, name, profiles_due, schedule_due))

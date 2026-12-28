@@ -4,7 +4,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import parse_qsl
 
 import httpx
@@ -41,11 +41,21 @@ class SemesterFetch:
         return valid_fetch_time(self.fetched_at, now)
 
 
-def valid_fetch_time(timestamp: str, now: datetime) -> bool:
+def valid_fetch_time(timestamp: str | None, now: datetime) -> bool:
+    if not timestamp:
+        return False
     try:
         return datetime.fromisoformat(timestamp) <= now
     except (TypeError, ValueError):
         return False
+
+
+def refresh_due(timestamp: str | None, now: datetime, interval: timedelta) -> bool:
+    try:
+        observed = datetime.fromisoformat(timestamp) if timestamp else None
+    except (TypeError, ValueError):
+        return True
+    return observed is None or now - observed >= interval
 
 
 def semester_fetches(
