@@ -7,6 +7,8 @@ from sqlalchemy import select
 
 from src.http import RequestSession
 from src.platforms.young_series import (
+    SERIES_FETCH_CONCURRENCY,
+    SERIES_FETCH_INTERVAL,
     SERIES_SOURCE,
     YoungSeriesResult,
     _student_sessions,
@@ -96,6 +98,33 @@ class YoungSeriesTest(unittest.TestCase):
 
 
 class YoungSeriesArchiveTest(unittest.IsolatedAsyncioTestCase):
+    async def test_series_requests_use_bounded_parallelism(self):
+        async with httpx.AsyncClient() as client:
+            with (
+                patch(
+                    "src.platforms.young_series.decide",
+                    new=AsyncMock(
+                        return_value={"api_url": "https://young.ustc.edu.cn/api/"}
+                    ),
+                ),
+                patch(
+                    "src.platforms.young_series.fetch_in_batches",
+                    new=AsyncMock(return_value=[("parent", [])]),
+                ) as batches,
+            ):
+                result = await fetch_young_series(
+                    RequestSession(client=client, page=None),
+                    [{"id": "parent", "itemCategory": "1"}],
+                )
+
+        assert result is not None
+        batches.assert_awaited_once()
+        assert batches.await_args is not None
+        _, parent_ids, concurrency, interval = batches.await_args.args
+        self.assertEqual(parent_ids, ["parent"])
+        self.assertEqual(concurrency, SERIES_FETCH_CONCURRENCY)
+        self.assertEqual(interval, SERIES_FETCH_INTERVAL)
+
     async def test_archived_parent_requires_matching_visible_school_detail(self):
         seen = []
 

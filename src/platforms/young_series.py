@@ -16,6 +16,11 @@ from src.sqlite_store import SQLiteModelStore
 SERIES_SOURCE = "young_student_series_items"
 SERIES_PATH = "item/scItem/selectSignChirdItem"
 DETAIL_PATH = "item/scItem/queryById"
+# Young exposes one detail endpoint per parent activity. Keep the request pool
+# bounded while allowing the slow upstream to make progress on more parents at
+# once. The stagger remains in place to avoid a burst at the service boundary.
+SERIES_FETCH_CONCURRENCY = 6
+SERIES_FETCH_INTERVAL = 0.9
 ARCHIVED_PARENT_STATES = {
     "-3",
     "10",
@@ -183,7 +188,10 @@ async def fetch_young_series(
             return parent_id, None
 
     results = await fetch_in_batches(
-        fetch, [*sorted(parent_ids), *sorted(archived_ids)], 3, 0.9
+        fetch,
+        [*sorted(parent_ids), *sorted(archived_ids)],
+        SERIES_FETCH_CONCURRENCY,
+        SERIES_FETCH_INTERVAL,
     )
     parents = {key: rows for key, rows in results if rows is not None}
     return YoungSeriesResult(
