@@ -83,23 +83,8 @@ jobs:
           USTC_CATALOG_REQUIRE_LOGIN: "1"
         run: |
           set -euo pipefail
-          rm -rf parts
-          mkdir -p parts
-          for platform in catalog jw young blackboard; do
-            echo "::group::Collect $platform"
-            uv run --no-dev python main.py --platform "$platform"
-            rm -rf "parts/static-$platform"
-            uv run --no-dev python -m tools.platform_snapshots extract build "parts/static-$platform" --platform "$platform"
-            echo "::endgroup::"
-          done
+          uv run --no-dev python main.py
           uv run --no-dev python -m tools.snapshot_health --build-status build/build-status.json
-      - name: Assemble SQLite
-        run: |
-          set -euo pipefail
-          rm -rf assembled
-          uv run --no-dev python -m tools.platform_snapshots merge parts assembled
-          rm -rf build
-          mv assembled build
       - name: Copy static validation inputs
         run: |
           cp -R static/. build/
