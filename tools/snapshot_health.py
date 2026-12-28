@@ -111,6 +111,23 @@ def incomplete_collectors(directory: Path, platform: str = "all") -> list[str]:
     return failures
 
 
+def validate_build_status(path: Path) -> list[str]:
+    """Return failed or missing builders from one assembled build-status file."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        builders = payload["builders"]
+        if not isinstance(builders, dict):
+            raise ValueError("builders is not an object")
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return ["build-status.json (missing or invalid status)"]
+    return [
+        name
+        for name in BUILDER_NAMES
+        if not isinstance(builders.get(name), dict)
+        or builders[name].get("status") != "ok"
+    ]
+
+
 def _published_time(value: object) -> datetime | None:
     if isinstance(value, str):
         try:
@@ -130,8 +147,14 @@ def _semester_count(data: dict, name: str) -> int:
 
 
 def _matching_publication(manifest: dict, status: dict) -> bool:
+    snapshot = status.get("snapshot")
+    snapshot_sha = (
+        snapshot.get("sha256")
+        if isinstance(snapshot, dict)
+        else status.get("snapshotSha256")
+    )
     return (
-        manifest["snapshot"]["sha256"] == status.get("snapshotSha256")
+        manifest["snapshot"]["sha256"] == snapshot_sha
         and manifest["generatedAt"] == status.get("generatedAt")
         and manifest["health"] == status.get("health")
     )
@@ -278,11 +301,13 @@ def _applied_url(value: str) -> str:
 def check_publication(
     max_age_hours: int | None, applied_url: str | None = None
 ) -> None:
-    base = "https://static.life-ustc.tiankaima.dev/"
+    base = "https://github.com/Life-USTC/static/releases/latest/download/"
     headers = {"Cache-Control": "no-cache", "Accept": "application/json"}
     try:
-        manifest = read_json(Request(base + "snapshot-manifest.json", headers=headers))
-        status = read_json(Request(base + "build-status.json", headers=headers))
+        manifest = read_json(Request(base + "manifest.json", headers=headers))
+        status = manifest
+        if "builders" not in manifest:
+            status = read_json(Request(base + "build-status.json", headers=headers))
         summary, ok = publication_summary(
             manifest, status, datetime.now(UTC), max_age_hours
         )
@@ -316,6 +341,11 @@ def main() -> None:
         action="store_true",
         help="Read the public manifest and collector report",
     )
+    source.add_argument(
+        "--build-status",
+        type=Path,
+        help="Validate one assembled build-status.json",
+    )
     parser.add_argument(
         "--max-age-hours",
         type=int,
@@ -341,7 +371,10 @@ def main() -> None:
             parser.error("--platform selects local collector artifacts only")
         check_publication(args.max_age_hours, args.applied_url)
         return
-    failures = incomplete_collectors(args.directory, args.platform)
+    if args.build_status is not None:
+        failures = validate_build_status(args.build_status)
+    else:
+        failures = incomplete_collectors(args.directory, args.platform)
     if failures:
         raise SystemExit("Incomplete collectors: " + ", ".join(failures))
     print("All requested collectors completed successfully")

@@ -156,8 +156,8 @@ class PublishedHealthTest(unittest.TestCase):
         self.assertEqual(
             [call.args[0].full_url for call in fetch.call_args_list],
             [
-                "https://static.life-ustc.tiankaima.dev/snapshot-manifest.json",
-                "https://static.life-ustc.tiankaima.dev/build-status.json",
+                "https://github.com/Life-USTC/static/releases/latest/download/manifest.json",
+                "https://github.com/Life-USTC/static/releases/latest/download/build-status.json",
             ],
         )
         self.assertIn("blackboard", output.getvalue())

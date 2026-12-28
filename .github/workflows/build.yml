@@ -4,8 +4,7 @@ on:
   schedule:
     - cron: "17 0 * * *"
   push:
-    branches:
-      - master
+    branches: [master]
     paths:
       - .github/workflows/build.yml
       - .python-version
@@ -15,190 +14,30 @@ on:
       - pyproject.toml
       - uv.lock
       - src/**
-      - static/**
-      - tools/**
+      - tools/platform_snapshots.py
+      - tools/pages_snapshot.py
+      - tools/release_snapshot.py
+      - tools/request_import.py
+      - tools/verify_build.py
+      - tools/snapshot_health.py
   workflow_dispatch:
-    inputs:
-      platform:
-        description: "Collector to rehearse (single collectors do not publish)"
-        type: choice
-        default: all
-        options: [all, catalog, jw, young, blackboard]
   repository_dispatch:
     types: [retry_job]
 
 permissions:
-  actions: read
-  contents: read
+  contents: write
 
 concurrency:
-  group: ${{ github.ref == 'refs/heads/master' && 'static-update' || format('static-update-{0}', github.ref) }}
+  group: static-snapshot
   cancel-in-progress: false
 
 jobs:
-  update:
-    name: Collect ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(inputs.platform && inputs.platform != 'all' && format('["{0}"]', inputs.platform) || '["catalog","jw","young","blackboard"]') }}
+  collect:
+    name: Collect
     runs-on: ubuntu-24.04
-    # A cold run includes all school semesters and bounded historical exam requests.
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository }}
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.26.10'
-          cache: false
-      - name: Install Client Core Passport helper
-        run: go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"
-      - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Install dependencies
-        run: uv sync --frozen --no-dev
-      - name: Restore collector cache
-        if: matrix.platform != 'young'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -euo pipefail
-          mkdir -p build
-          mapfile -t run_ids < <(
-            gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
-              --branch master --limit 30 --json databaseId,conclusion \
-              --jq '[.[] | select(.conclusion == "success")][:10][].databaseId'
-          )
-          restore_pages_cache() {
-            local manifest="$cache/unpacked/snapshot-manifest.json"
-            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-              --name github-pages --dir "$cache/pages" || return 1
-            mkdir -p "$cache/unpacked" || return 1
-            tar -xf "$cache/pages/artifact.tar" -C "$cache/unpacked" || return 1
-            rm "$cache/pages/artifact.tar" || return 1
-            if [ -f build/previous-run-id ]; then
-              jq -e --arg schema "$catalog_schema" \
-                '.snapshotSchemaVersion == $schema and .sourceAvailability.unavailableExamSemesterJwIds == []' \
-                "$manifest" >/dev/null || return 1
-            fi
-            uv run --no-dev python -m tools.pages_snapshot restore "$cache/unpacked" "$cache/restored"
-          }
-          for run_id in "${run_ids[@]}"; do
-            cache="$RUNNER_TEMP/cache-$run_id"
-            if [ "$PLATFORM" = blackboard ]; then
-              if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-                --name static-collector-cache --dir "$cache" && \
-                test -s "$cache/blackboard-cache.json"; then
-                mv "$cache/blackboard-cache.json" build/
-                exit 0
-              fi
-              if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-                --name static-blackboard --dir "$cache/blackboard" && \
-                test -s "$cache/blackboard/life-ustc-static.sqlite" && \
-                uv run --no-dev python -m tools.platform_snapshots blackboard-cache \
-                  "$cache/blackboard/life-ustc-static.sqlite" build; then
-                exit 0
-              fi
-              continue
-            fi
-            if [ "$PLATFORM" = jw ] && \
-              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-                --name static-collector-cache --dir "$cache" && \
-              test -f "$cache/jw-cache-ready" && \
-              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-                --name static-jw --dir "$cache/jw" && \
-              test -s "$cache/jw/life-ustc-static.sqlite" && \
-              jq -e '.builders.jw.status == "ok"' "$cache/jw/build-status.json" >/dev/null; then
-              mv "$cache/jw/life-ustc-static.sqlite" build/
-              exit 0
-            fi
-            if restore_pages_cache; then
-              if [ -f build/previous-run-id ]; then
-                echo "Checking historical exam coverage from run $run_id"
-                uv run --no-dev python -m tools.platform_snapshots restore-exams \
-                  "$cache/restored/life-ustc-static.sqlite" build/life-ustc-static.sqlite
-                exit 0
-              fi
-              mv "$cache/restored/life-ustc-static.sqlite" build/
-              echo "Restored $PLATFORM from run $run_id"
-              if [ "$PLATFORM" = catalog ]; then
-                printf '%s\n' "$run_id" > build/previous-run-id
-                # Keep the latest database. An older verified publication may
-                # still have exams lost to a failed historical refresh.
-                if jq -e '.sourceAvailability.unavailableExamSemesterJwIds | length > 0' \
-                  "$cache/unpacked/snapshot-manifest.json" >/dev/null; then
-                  catalog_schema=$(jq -r '.snapshotSchemaVersion' "$cache/unpacked/snapshot-manifest.json")
-                  continue
-                fi
-              fi
-              exit 0
-            fi
-          done
-          if [ ! -f build/previous-run-id ]; then
-            echo "No previous $PLATFORM cache available"
-          fi
-      - name: Collect platform
-        continue-on-error: true
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          TZ: "Asia/Shanghai"
-          USTC_PORTAL_TOKEN: ${{ secrets.USTC_PORTAL_TOKEN }}
-          USTC_IDENTITY: ${{ vars.USTC_IDENTITY }}
-          USTC_CATALOG_REQUIRE_LOGIN: "1"
-        run: |
-          uv run --no-dev python main.py --platform "$PLATFORM"
-      - name: Extract platform result
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: uv run --no-dev python -m tools.platform_snapshots extract build out --platform "$PLATFORM"
-      - name: Upload collector status
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: collector-status-${{ matrix.platform }}
-          path: build/build-status.json
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload platform result
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: static-${{ matrix.platform }}
-          path: out/
-          compression-level: 1
-          retention-days: 7
-
-  completeness:
-    name: Collector completeness
-    needs: update
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Download collector statuses
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: collector-status-*
-          path: collector-statuses/
-      - name: Require every selected collector to succeed
-        env:
-          PLATFORM: ${{ inputs.platform || 'all' }}
-        run: python3 -m tools.snapshot_health collector-statuses --platform "$PLATFORM"
-
-  assemble:
-    name: Assemble
+    timeout-minutes: 120
     outputs:
-      snapshot: ${{ steps.pages.outputs.snapshot }}
-    if: ${{ !inputs.platform || inputs.platform == 'all' }}
-    needs: update
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+      snapshot: ${{ steps.release-input.outputs.snapshot }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -213,46 +52,54 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install dependencies
         run: uv sync --frozen --no-dev
-      - name: Download platform results
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: static-{catalog,jw,young,blackboard}
-          path: parts/
-      - name: Assemble SQLite
+      - name: Restore latest Release snapshot
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_BASE: https://github.com/Life-USTC/static/releases/latest/download
         run: |
           set -euo pipefail
-          result=0
-          uv run --no-dev python -m tools.platform_snapshots merge parts build || result=$?
-          if [ "$result" -eq 75 ]; then
-            read -r previous_run < parts/static-catalog/previous-run-id
-            prior="$RUNNER_TEMP/previous-pages"
-            gh run download "$previous_run" --repo "$GITHUB_REPOSITORY" \
-              --name github-pages --dir "$prior"
-            mkdir -p "$prior/unpacked"
-            tar -xf "$prior/artifact.tar" -C "$prior/unpacked"
-            uv run --no-dev python -m tools.pages_snapshot restore "$prior/unpacked" "$prior/restored"
-            uv run --no-dev python -m tools.platform_snapshots merge parts build \
-              --previous "$prior/restored/life-ustc-static.sqlite"
-          else
-            exit "$result"
+          mkdir -p build/restore
+          if curl --fail --location --retry 3 "$RELEASE_BASE/manifest.json" -o build/restore/manifest.json && \
+             curl --fail --location --retry 3 "$RELEASE_BASE/data.sqlite.gz" -o build/restore/data.sqlite.gz; then
+            uv run --no-dev python -m tools.pages_snapshot restore-release build/restore build/life-ustc-static.sqlite
+            echo "Restored the latest GitHub Release snapshot"
+            exit 0
           fi
-      - name: Cache collector state
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: static-collector-cache
-          path: |
-            build/blackboard-cache.json
-            build/jw-cache-ready
-          retention-days: 7
-      - name: Copy static assets
+          echo "No Release snapshot available, bootstrapping from the existing Pages publication"
+          curl --fail --location --retry 3 https://static.life-ustc.tiankaima.dev/snapshot-manifest.json -o build/restore/snapshot-manifest.json
+          curl --fail --location --retry 3 https://static.life-ustc.tiankaima.dev/life-ustc-static.sqlite.gz -o build/restore/life-ustc-static.sqlite.gz
+          uv run --no-dev python -m tools.pages_snapshot restore build/restore build/life-ustc-static.sqlite
+      - name: Collect all platforms
+        env:
+          TZ: Asia/Shanghai
+          USTC_PORTAL_TOKEN: ${{ secrets.USTC_PORTAL_TOKEN }}
+          USTC_IDENTITY: ${{ vars.USTC_IDENTITY }}
+          USTC_CATALOG_REQUIRE_LOGIN: "1"
+        run: |
+          set -euo pipefail
+          rm -rf parts
+          mkdir -p parts
+          for platform in catalog jw young blackboard; do
+            echo "::group::Collect $platform"
+            uv run --no-dev python main.py --platform "$platform"
+            rm -rf "parts/static-$platform"
+            uv run --no-dev python -m tools.platform_snapshots extract build "parts/static-$platform" --platform "$platform"
+            echo "::endgroup::"
+          done
+          uv run --no-dev python -m tools.snapshot_health --build-status build/build-status.json
+      - name: Assemble SQLite
+        run: |
+          set -euo pipefail
+          rm -rf assembled
+          uv run --no-dev python -m tools.platform_snapshots merge parts assembled
+          rm -rf build
+          mv assembled build
+      - name: Copy static validation inputs
         run: |
           cp -R static/. build/
           uv run --no-dev python -m tools.bus_data_gen --publish-dir build
       - name: Restore generated room maps
         id: room-maps
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@55cbb8343c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/room_maps.json
@@ -260,85 +107,84 @@ jobs:
           key: room-maps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.python-version', 'uv.lock', 'tools/room_maps.py', 'static/room_map_annotations.json', 'static/imgs/**') }}
       - name: Generate room maps
         if: steps.room-maps.outputs.cache-hit != 'true'
+        run: uv run --no-dev python -m tools.room_maps --source-dir static --output-dir build
+      - name: Verify snapshot
+        run: uv run --no-dev python tools/verify_build.py
+      - name: Prepare Release files
+        id: release-input
         run: |
-          uv run --no-dev python -m tools.room_maps --source-dir static --output-dir build
-      - name: Verify SQLite snapshots and schemas
-        run: |
-          uv run --no-dev python tools/verify_build.py
-      - name: Prepare Pages artifact
-        id: pages
-        run: |
-          rm -f build/blackboard-cache.json build/jw-cache-ready
-          uv run --no-dev python -m tools.pages_snapshot prepare build "$RUNNER_TEMP/static-pages"
-          jq -er '"snapshot=" + ({sha256: .snapshot.sha256, generatedAt} | tojson)' "$RUNNER_TEMP/static-pages/snapshot-manifest.json" >> "$GITHUB_OUTPUT"
-      - name: Explain workflow artifacts
-        run: |
-          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          ## Workflow artifacts
-
-          `github-pages` is the published static site and the only artifact consumed by the deployment.
-          The `static-*`, `collector-status-*`, and `static-collector-cache` artifacts are short-lived
-          internal handoffs used by later jobs or the next incremental build. They are not additional
-          public snapshots and do not need to be downloaded for normal verification.
-          EOF
-      - name: Upload static files as artifact
-        id: deployment
-        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+          set -euo pipefail
+          rm -rf release-input
+          uv run --no-dev python -m tools.pages_snapshot prepare-release build release-input
+          jq -er '"snapshot=" + ({sha256: .snapshot.sha256, generatedAt} | tojson)' release-input/manifest.json >> "$GITHUB_OUTPUT"
+      - name: Upload Release input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ runner.temp }}/static-pages/
-          include-hidden-files: true
-          retention-days: 7
+          name: release-input
+          path: |
+            release-input/data.sqlite.gz
+            release-input/manifest.json
+          retention-days: 1
 
-  deploy:
-    name: Deploy
-    if: github.ref == 'refs/heads/master'
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  release:
+    name: Release
+    needs: collect
     runs-on: ubuntu-24.04
-    needs: assemble
+    outputs:
+      snapshot: ${{ steps.identity.outputs.snapshot }}
     steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - name: Download Release input
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-input
+          path: release-input
+      - name: Create timestamped Release
+        id: identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SNAPSHOT: ${{ needs.collect.outputs.snapshot }}
+        run: |
+          set -euo pipefail
+          timestamp=$(date -u +%s)
+          tag="snapshot-$timestamp"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$timestamp" --draft \
+            --notes "Static snapshot generated at $(jq -r .generatedAt release-input/manifest.json)."
+          gh release upload "$tag" release-input/data.sqlite.gz release-input/manifest.json \
+            --repo "$GITHUB_REPOSITORY"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          git tag -f latest "$GITHUB_SHA"
+          git push --force origin refs/tags/latest
+          jq -er '"snapshot=" + ({sha256: .snapshot.sha256, generatedAt} | tojson)' release-input/manifest.json >> "$GITHUB_OUTPUT"
+          echo "Published $tag"
 
-  request-import:
+  import:
     name: Import
-    needs: [assemble, deploy]
-    if: github.ref == 'refs/heads/master'
+    needs: release
     runs-on: ubuntu-24.04
     timeout-minutes: 2
-    permissions:
-      contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Request production snapshot import
         env:
-          STATIC_IMPORT_SNAPSHOT: ${{ needs.assemble.outputs.snapshot }}
+          STATIC_IMPORT_SNAPSHOT: ${{ needs.release.outputs.snapshot }}
           STATIC_IMPORT_WEBHOOK_URL: ${{ secrets.STATIC_IMPORT_WEBHOOK_URL }}
           STATIC_IMPORT_WEBHOOK_SECRET: ${{ secrets.STATIC_IMPORT_WEBHOOK_SECRET }}
         run: |
-          test -n "$STATIC_IMPORT_WEBHOOK_URL" || { echo "::error::STATIC_IMPORT_WEBHOOK_URL is required"; exit 1; }
-          test -n "$STATIC_IMPORT_WEBHOOK_SECRET" || { echo "::error::STATIC_IMPORT_WEBHOOK_SECRET is required"; exit 1; }
+          set -euo pipefail
           python tools/request_import.py
 
-  verify-import:
-    name: Confirm Server import
-    needs: [assemble, request-import]
+  verify:
+    name: Verify
+    needs: [release, import]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    permissions:
-      contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check the exact deployment and report latency
-        shell: bash
+      - name: Verify Release and Server receipt
         env:
-          STATIC_IMPORT_SNAPSHOT: ${{ needs.assemble.outputs.snapshot }}
+          STATIC_IMPORT_SNAPSHOT: ${{ needs.release.outputs.snapshot }}
         run: python3 -m tools.monitor_snapshot | tee -a "$GITHUB_STEP_SUMMARY"

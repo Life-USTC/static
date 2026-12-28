@@ -24,6 +24,8 @@ from tools.sqlite_file import (
 
 FULL_SNAPSHOT_FILENAME = SNAPSHOT_FILENAME + ".gz"
 MANIFEST_FILENAME = "snapshot-manifest.json"
+RELEASE_SNAPSHOT_FILENAME = "data.sqlite.gz"
+RELEASE_MANIFEST_FILENAME = "manifest.json"
 MANIFEST_MAX_BYTES = 64 * 1024
 PAGES_MAX_BYTES = 1_000_000_000
 DIAGNOSTICS = (".*", "*.observed.schema.json", "contract-report.json")
@@ -60,7 +62,7 @@ def _artifact_identity(entry: object) -> tuple[int, str]:
 
 
 def _restore_verified_snapshot(
-    manifest_path: Path, archive: Path, snapshot: Path
+    manifest_path: Path, archive: Path, snapshot: Path, archive_name: str
 ) -> dict[str, str]:
     with manifest_path.open("rb") as report:
         body = report.read(MANIFEST_MAX_BYTES + 1)
@@ -85,10 +87,7 @@ def _restore_verified_snapshot(
     ):
         raise ValueError("Invalid snapshot manifest metadata")
     compressed = manifest.get("compressedSnapshot")
-    if (
-        not isinstance(compressed, dict)
-        or compressed.get("url") != FULL_SNAPSHOT_FILENAME
-    ):
+    if not isinstance(compressed, dict) or compressed.get("url") != archive_name:
         raise ValueError("Unexpected snapshot archive name")
     compressed_size, compressed_digest = _artifact_identity(compressed)
     raw_size, raw_digest = _artifact_identity(manifest.get("snapshot"))
@@ -123,7 +122,9 @@ def copy_snapshot(source: Path, snapshot: Path, publish: bool) -> dict[str, str]
     if not publish:
         manifest = source / MANIFEST_FILENAME
         if manifest.exists():
-            return _restore_verified_snapshot(manifest, archive, snapshot)
+            return _restore_verified_snapshot(
+                manifest, archive, snapshot, FULL_SNAPSHOT_FILENAME
+            )
         # Some older Pages builds shipped gzip before manifests were introduced.
         if archive.exists():
             with gzip.open(archive, "rb") as packed, snapshot.open("wb") as output:
@@ -172,9 +173,17 @@ def _semester_ids(metadata: dict[str, str], key: str) -> list[int]:
     return [int(value) for value in metadata.get(key, "").split(",") if value]
 
 
-def _write_manifest(staged: Path, snapshot: Path, db: Connection, table: Table) -> None:
+def _write_manifest(
+    staged: Path,
+    snapshot: Path,
+    db: Connection,
+    table: Table,
+    *,
+    archive_name: str = FULL_SNAPSHOT_FILENAME,
+    manifest_name: str = MANIFEST_FILENAME,
+) -> None:
     metadata = dict(db.execute(select(table.c.key, table.c.value)).all())
-    compressed = staged / FULL_SNAPSHOT_FILENAME
+    compressed = staged / archive_name
     status_path = staged / "build-status.json"
     assembled = json.loads(status_path.read_text(encoding="utf-8"))
     if (
@@ -211,20 +220,76 @@ def _write_manifest(staged: Path, snapshot: Path, db: Connection, table: Table) 
                 metadata, "catalog_exam_unavailable_semester_ids"
             ),
         },
+        "retainedCurriculumSemesterJwIds": status["retainedCurriculumSemesterJwIds"],
+        "builders": status["builders"],
         "snapshot": {
             "sha256": snapshot_sha256,
             "size": snapshot.stat().st_size,
         },
         "compressedSnapshot": {
-            "url": FULL_SNAPSHOT_FILENAME,
+            "url": archive_name,
             "sha256": _sha256(compressed),
             "size": compressed.stat().st_size,
         },
     }
-    (staged / MANIFEST_FILENAME).write_text(
+    (staged / manifest_name).write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+
+
+def prepare_release(source: Path, target: Path) -> None:
+    """Prepare only the two files uploaded to a GitHub Release."""
+    source, target = source.resolve(), target.resolve()
+    if source.is_relative_to(target) or target.is_relative_to(source):
+        raise ValueError("Source and destination must be separate directories")
+    with TemporaryDirectory(dir=target.parent) as scratch:
+        staged = Path(scratch) / "release"
+        staged.mkdir()
+        shutil.copyfile(source / "build-status.json", staged / "build-status.json")
+        snapshot = Path(scratch) / SNAPSHOT_FILENAME
+        copy_snapshot(source, snapshot, True)
+        with snapshot_connection(snapshot, read_only=True) as db:
+            check_snapshot_integrity(db)
+            schema = MetaData()
+            metadata = Table("metadata", schema, autoload_with=db)
+            fetches = Table("upstream_fetches", schema, autoload_with=db)
+            db.execute(
+                select(metadata.c.key, fetches.c.id)
+                .select_from(metadata.join(fetches, true()))
+                .limit(1)
+            ).first()
+            _check_references(db, fetches)
+            archive = staged / RELEASE_SNAPSHOT_FILENAME
+            _compress_snapshot(snapshot, archive)
+            _write_manifest(
+                staged,
+                snapshot,
+                db,
+                metadata,
+                archive_name=RELEASE_SNAPSHOT_FILENAME,
+                manifest_name=RELEASE_MANIFEST_FILENAME,
+            )
+        (staged / "build-status.json").unlink()
+        staged.rename(target)
+
+
+def restore_release(source: Path, target: Path) -> dict[str, str]:
+    """Restore a verified GitHub Release into the raw snapshot path."""
+    source, target = source.resolve(), target.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".tmp")
+    try:
+        result = _restore_verified_snapshot(
+            source / RELEASE_MANIFEST_FILENAME,
+            source / RELEASE_SNAPSHOT_FILENAME,
+            temporary,
+            RELEASE_SNAPSHOT_FILENAME,
+        )
+        temporary.replace(target)
+        return result
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def stage(source: Path, target: Path, *, publish: bool) -> int | None:
@@ -298,10 +363,18 @@ def report_pages_usage(size: int, summary: Path | None = None) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "restore"))
+    parser.add_argument(
+        "command", choices=("prepare", "restore", "prepare-release", "restore-release")
+    )
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
     args = parser.parse_args()
+    if args.command == "prepare-release":
+        prepare_release(args.source, args.target)
+        raise SystemExit(0)
+    if args.command == "restore-release":
+        restore_release(args.source, args.target)
+        raise SystemExit(0)
     size = stage(args.source, args.target, publish=args.command == "prepare")
     if size is not None:
         summary = os.environ.get("GITHUB_STEP_SUMMARY")

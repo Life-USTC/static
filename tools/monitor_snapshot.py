@@ -15,7 +15,7 @@ from tools.snapshot_health import (
     publication_summary,
 )
 
-BASE = "https://static.life-ustc.tiankaima.dev/"
+BASE = "https://github.com/Life-USTC/static/releases/latest/download/"
 RECEIPT = "https://life-ustc.tiankaima.dev/api/catalog/snapshot"
 WARN_SECONDS = 10 * 60
 IMPORT_SECONDS = 30 * 60
@@ -63,8 +63,10 @@ def monitor(expected: dict | None = None) -> None:
         reason = "Snapshot metadata or Server receipt unavailable or invalid."
         try:
             if expected is None:
-                manifest = fetch(BASE + "snapshot-manifest.json")
-                status = fetch(BASE + "build-status.json")
+                manifest = fetch(BASE + "manifest.json")
+                status = manifest
+                if "builders" not in manifest:
+                    status = fetch(BASE + "build-status.json")
                 report, healthy = publication_summary(
                     manifest, status, datetime.now(UTC), MAX_AGE_HOURS
                 )

@@ -1,0 +1,64 @@
+name: Static Assets
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/static-assets.yml
+      - static/**
+      - tools/bus_data_gen.py
+      - tools/bus_timetables.py
+      - tools/room_maps.py
+      - .python-version
+      - pyproject.toml
+      - uv.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-assets
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish static assets
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install dependencies
+        run: uv sync --frozen --no-dev
+      - name: Build static assets
+        run: |
+          set -euo pipefail
+          rm -rf publish
+          mkdir publish
+          cp -R static/. publish/
+          uv run --no-dev python -m tools.bus_data_gen --publish-dir publish
+          uv run --no-dev python -m tools.room_maps --source-dir static --output-dir publish
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: publish/
+          include-hidden-files: true
+          retention-days: 7
+
+  deploy:
+    name: Deploy static assets
+    needs: publish
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

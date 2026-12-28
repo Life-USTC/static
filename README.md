@@ -1,7 +1,7 @@
 # Life@USTC Static
 
 为 Life@USTC **server** 准备的上游科大数据快照仓库。不面向终端用户；成功构建后发布到
-GitHub Pages，由 [Static Import Bridge](https://github.com/Life-USTC/static-import-bridge) 导入数据库。
+带 Unix Timestamp 的 GitHub Release，由 [Static Import Bridge](https://github.com/Life-USTC/static-import-bridge) 导入数据库。
 
 站点根：`https://static.life-ustc.tiankaima.dev/`
 
@@ -9,8 +9,8 @@ GitHub Pages，由 [Static Import Bridge](https://github.com/Life-USTC/static-im
 
 | 产物 | 内容 |
 |------|------|
-| `life-ustc-static.sqlite.gz` | 完整 SQLite 快照，供 Bridge 导入及增量构建恢复 |
-| `snapshot-manifest.json` | 快照 schema、生成时间、原始/压缩 SHA-256 与大小、来源不可用范围及 `complete` / `degraded` 健康状态；Bridge 先读取它避免重复下载 |
+| `data.sqlite.gz` | 完整 SQLite 快照，供 Bridge 导入及增量构建恢复 |
+| `manifest.json` | 快照 schema、生成时间、原始/压缩 SHA-256 与大小、来源不可用范围及 `complete` / `degraded` 健康状态；Bridge 先读取它避免重复下载 |
 | `build-status.json` | 各采集器本次结果、最近一次成功时间及沿用旧课表的学期 |
 | `life-ustc-static-guesses.sqlite` | 无法直接从上游键出的推断关系 |
 | `schemas/upstream/*.expected.schema.json` | 从 Pydantic 生成的上游契约 |
@@ -19,8 +19,9 @@ GitHub Pages，由 [Static Import Bridge](https://github.com/Life-USTC/static-im
 | `geo_data.json` / `building_img_rules.json` / `feed_source.json` / `imgs/` | 地理、建筑图规则、订阅源元数据与图片 |
 | `room_maps.json` / `imgs/rooms/` | 由 `room_map_annotations.json` 生成的、按房间高亮的楼层图 |
 
-Pages 已停止提供旧的精简版 `/life-ustc-static.sqlite`。原来直接下载该文件的脚本请改读
-[`snapshot-manifest.json`](https://static.life-ustc.tiankaima.dev/snapshot-manifest.json)
+快照 Release 使用 `snapshot-<Unix Timestamp>` tag，并将最新版本标记为 GitHub Latest Release。
+脚本应读取
+[`manifest.json`](https://github.com/Life-USTC/static/releases/latest/download/manifest.json)
 中的 `compressedSnapshot.url`，相对清单地址下载 gzip 并解压。解压后是完整数据库，
 包含旧精简版省略的课程目录、教务和 Young 数据。本地构建和缓存仍使用 `life-ustc-static.sqlite`。
 
@@ -49,7 +50,8 @@ manifest 记录实际发布的压缩包及解压后的快照校验值。
 
 日历的起止日均包含当天。`windows` 逐段指定每张表用自然星期、指定日型或停运，
 `tables` 提供来源、乘车点及加班车标识。没有覆盖的日期表示尚无已核实的安排。
-发布后，服务端在缓存刷新时直接校验并使用 `bus_calendar_v1.json`，无需后台导入或批准。
+静态资源仍由 GitHub Pages 提供。发布后，服务端在缓存刷新时直接校验并使用
+`bus_calendar_v1.json`，无需后台导入或批准。
 修订班次请使用新的发布标识。用[公开查询](https://life-ustc.tiankaima.dev/api/catalog/bus/calendar?serviceDate=2026-12-21)
 核对版本号、切换前后两天的班次以及未公布日期。校验失败时，服务端继续使用已校验的日历。
 
@@ -147,7 +149,7 @@ python3 -m tools.snapshot_health --published \
 ### 自动监控
 
 - [Static Snapshot](.github/workflows/build.yml) 的 `Confirm Server import` 在通知入队后每分钟读取公开回执，
-  只接受本次构建的哈希和生成时间。摘要显示从生成到首次确认的秒数，包括 Pages 发布、排队和采样等待。
+  只接受本次构建的哈希和生成时间。摘要显示从生成到首次确认的秒数，包括 Release 发布、排队和采样等待。
   超过 10 分钟会标记警告，监测 30 分钟仍未确认则任务失败。重跑历史任务时，旧快照可能已被后续发布替代。
 - [Snapshot monitor](.github/workflows/snapshot-monitor.yml) 每小时第 43 分钟独立检查，可手动运行。
   发布或任一采集器成功时间超过 36 小时、采集降级、发布文件不一致或 Server 未跟上都会使检查失败。
@@ -245,9 +247,9 @@ SHA-256 与大小，不重复下载。
 `--platform catalog`、`--platform jw`、`--platform young` 或 `--platform blackboard`。
 需要观察上游契约时运行 `uv run python main.py --verify-upstream-contract`。
 
-Pages 发布成功后，`request-import` 通过 webhook 触发服务端导入。配置项为
+Release 发布成功后，`request-import` 通过 webhook 触发服务端导入。配置项为
 `STATIC_IMPORT_WEBHOOK_URL` 和 `STATIC_IMPORT_WEBHOOK_SECRET`。即使 workflow 成功，
-也应检查 manifest 中的 `health` 和不可用来源。通知携带本次 Pages 构建的原始 SQLite SHA-256 和生成时间。
+也应检查 manifest 中的 `health` 和不可用来源。通知携带本次 Release 的原始 SQLite SHA-256 和生成时间。
 `Import` 步骤成功表示通知已入队；数据库提交与缓存刷新结果由 [Bridge worker](https://github.com/Life-USTC/static-import-bridge) 记录。
 
 本地检查使用 `uv run ruff check .`、`uv run ruff format --check .` 和
