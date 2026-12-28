@@ -195,3 +195,4 @@ jobs:
         env:
           STATIC_IMPORT_SNAPSHOT: ${{ needs.release.outputs.snapshot }}
         run: python3 -m tools.monitor_snapshot | tee -a "$GITHUB_STEP_SUMMARY"
+
