@@ -652,6 +652,50 @@ class SemesterCacheTest(unittest.TestCase):
                 expected,
             )
 
+    def test_current_and_next_refresh_daily_far_future_refreshes_weekly(self):
+        now = datetime(2026, 12, 28, tzinfo=UTC)
+        current = Semester(
+            "461", "current", int(now.timestamp() - 86400), int(now.timestamp() + 86400)
+        )
+        next_term = Semester(
+            "481",
+            "next",
+            int(now.timestamp() + 30 * 86400),
+            int(now.timestamp() + 90 * 86400),
+        )
+        far_future = Semester(
+            "482",
+            "far",
+            int(now.timestamp() + 120 * 86400),
+            int(now.timestamp() + 180 * 86400),
+        )
+        fetched = {
+            term.id: now.isoformat() for term in (current, next_term, far_future)
+        }
+        cached = {current.id, next_term.id, far_future.id}
+        self.assertEqual(
+            _semesters_to_refresh(
+                [current, next_term, far_future],
+                cached_semester_ids=cached,
+                fetched_at=fetched,
+                now=now + timedelta(days=1),
+                now_timestamp=(now + timedelta(days=1)).timestamp(),
+                verify_upstream_contract=False,
+            ),
+            [current, next_term],
+        )
+        self.assertEqual(
+            _semesters_to_refresh(
+                [current, next_term, far_future],
+                cached_semester_ids=cached,
+                fetched_at=fetched,
+                now=now + timedelta(days=8),
+                now_timestamp=(now + timedelta(days=8)).timestamp(),
+                verify_upstream_contract=False,
+            ),
+            [next_term, far_future],
+        )
+
     def test_successful_historical_catalog_receipts_do_not_expire(self):
         now = datetime.now(UTC)
         with closing(SQLiteModelStore(":memory:")) as store:

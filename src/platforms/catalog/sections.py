@@ -314,7 +314,16 @@ def _signature(lessons):
 
 
 async def _refresh_term(
-    session, store, term, cached, now, *, explicit, public_cached, curriculum
+    session,
+    store,
+    term,
+    cached,
+    now,
+    *,
+    explicit,
+    public_cached,
+    curriculum,
+    refresh_interval: timedelta | None = None,
 ):
     key = f"catalog_semester_details_{term.id}"
     metadata_table = store.table("metadata")
@@ -350,7 +359,7 @@ async def _refresh_term(
     )
     max_age = None
     if not ended:
-        max_age = (
+        max_age = refresh_interval or (
             ACTIVE_REFRESH_AGE
             if date.fromisoformat(term.start) <= today
             else RECENT_TERM_REFRESH_AGE
@@ -506,8 +515,24 @@ async def refresh_catalog_semester_details(
                 or term.id in cached
             )
         ]
+        upcoming = sorted(
+            (term for term in terms.values() if date.fromisoformat(term.start) > today),
+            key=lambda term: (term.start, term.id),
+        )
+        selected.extend(upcoming[:1])
     if not selected:
         raise ValueError("Public semester index provided no active or cached semesters")
+    active = [
+        term
+        for term in selected
+        if date.fromisoformat(term.start) <= today <= date.fromisoformat(term.end)
+    ]
+    future = sorted(
+        (term for term in selected if date.fromisoformat(term.start) > today),
+        key=lambda term: (term.start, term.id),
+    )
+    daily_ids = {term.id for term in active}
+    daily_ids.update(term.id for term in future[: max(0, 2 - len(daily_ids))])
     failures = []
     for term in sorted(selected, key=lambda row: (row.start, row.id), reverse=True):
         signature = _signature(curriculum[term.id]) if term.id in verified else None
@@ -521,6 +546,11 @@ async def refresh_catalog_semester_details(
                 explicit=semester_ids is not None,
                 public_cached=term.id in public,
                 curriculum=signature,
+                refresh_interval=(
+                    timedelta(days=1 if term.id in daily_ids else 7)
+                    if term.id in daily_ids or date.fromisoformat(term.start) > today
+                    else None
+                ),
             ):
                 continue
         except (httpx.HTTPError, ValueError) as error:

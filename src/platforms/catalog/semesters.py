@@ -2,8 +2,8 @@
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select
 
@@ -11,6 +11,7 @@ from src.batch import fetch_in_batches
 from src.curriculum import (
     UPSTREAM_UNAVAILABLE,
     completed_fetch,
+    refresh_due,
     semester_fetches,
     semester_id_list,
     unavailable_error,
@@ -184,17 +185,50 @@ def _semesters_to_refresh(
     semesters: list[Semester],
     *,
     cached_semester_ids: set[str],
+    fetched_at: Mapping[str, str] | None = None,
     now_timestamp: float,
+    now: datetime | None = None,
     verify_upstream_contract: bool,
 ) -> list[Semester]:
     if verify_upstream_contract:
         return semesters
-    return [
+    current = now or datetime.fromtimestamp(now_timestamp, UTC)
+    active = [
         semester
         for semester in semesters
         if not _semester_has_ended(semester, now_timestamp)
-        or semester.id not in cached_semester_ids
+        and semester.startDate <= now_timestamp
     ]
+    future = sorted(
+        (semester for semester in semesters if semester.startDate > now_timestamp),
+        key=lambda semester: (semester.startDate, semester.id),
+    )
+    daily_ids = {semester.id for semester in active}
+    daily_ids.update(semester.id for semester in future[: max(0, 2 - len(daily_ids))])
+    fetched_at = fetched_at or {}
+    return [
+        semester
+        for semester in semesters
+        if (
+            semester.id not in cached_semester_ids
+            or (
+                not _semester_has_ended(semester, now_timestamp)
+                and refresh_due(
+                    fetched_at.get(semester.id),
+                    current,
+                    timedelta(days=1 if semester.id in daily_ids else 7),
+                )
+            )
+        )
+    ]
+
+
+def _completed_fetch_times(store: SQLiteModelStore, source: str) -> dict[str, str]:
+    return {
+        term: receipts[0].fetched_at
+        for term, receipts in semester_fetches(store, source).items()
+        if completed_fetch(receipts)
+    }
 
 
 def _register_catalog_tables(store: SQLiteModelStore) -> None:
@@ -392,12 +426,16 @@ async def refresh_catalog_curriculum(
     lesson_terms = _semesters_to_refresh(
         semesters,
         cached_semester_ids=_cached_semester_ids(store, CATALOG_LESSONS, now),
+        fetched_at=_completed_fetch_times(store, CATALOG_LESSONS),
+        now=now,
         now_timestamp=now.timestamp(),
         verify_upstream_contract=verify_upstream_contract,
     )
     exam_terms = _semesters_to_refresh(
         semesters,
         cached_semester_ids=_cached_semester_ids(store, CATALOG_EXAMS, now),
+        fetched_at=_completed_fetch_times(store, CATALOG_EXAMS),
+        now=now,
         now_timestamp=now.timestamp(),
         verify_upstream_contract=verify_upstream_contract,
     )
