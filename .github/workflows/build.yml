@@ -55,6 +55,7 @@ jobs:
       - name: Restore latest Release snapshot
         env:
           RELEASE_BASE: https://github.com/Life-USTC/static/releases/latest/download
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p build/restore
@@ -64,10 +65,16 @@ jobs:
             echo "Restored the latest GitHub Release snapshot"
             exit 0
           fi
-          echo "No Release snapshot available, bootstrapping from the existing Pages publication"
-          curl --fail --location --retry 3 https://static.life-ustc.tiankaima.dev/snapshot-manifest.json -o build/restore/snapshot-manifest.json
-          curl --fail --location --retry 3 https://static.life-ustc.tiankaima.dev/life-ustc-static.sqlite.gz -o build/restore/life-ustc-static.sqlite.gz
-          uv run --no-dev python -m tools.pages_snapshot restore build/restore build/life-ustc-static.sqlite
+          echo "No Release snapshot available, bootstrapping from the last pre-migration Pages artifact"
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml --branch master --limit 20 \
+            --json databaseId,conclusion --jq '[.[] | select(.conclusion == "success")][0].databaseId')
+          test -n "$run_id" && test "$run_id" != "null"
+          mkdir -p build/restore/pages
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name github-pages --dir build/restore/pages
+          mkdir -p build/restore/unpacked
+          tar -xf build/restore/pages/artifact.tar -C build/restore/unpacked
+          uv run --no-dev python -m tools.pages_snapshot restore build/restore/unpacked build/restore/restored
+          mv build/restore/restored/life-ustc-static.sqlite build/life-ustc-static.sqlite
       - name: Collect all platforms
         env:
           TZ: Asia/Shanghai
@@ -99,7 +106,7 @@ jobs:
           uv run --no-dev python -m tools.bus_data_gen --publish-dir build
       - name: Restore generated room maps
         id: room-maps
-        uses: actions/cache@55cbb8343c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/room_maps.json
