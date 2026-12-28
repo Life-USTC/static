@@ -99,7 +99,7 @@ jobs:
           uv run --no-dev python -m tools.bus_data_gen --publish-dir build
       - name: Restore generated room maps
         id: room-maps
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@55cbb8343c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/room_maps.json
