@@ -71,7 +71,8 @@ jobs:
             --jq '[.artifacts[]
               | select(.expired == false
                   and .workflow_run != null
-                  and .workflow_run.head_branch == "master")
+                  and .workflow_run.head_branch == "master"
+                  and .workflow_run.conclusion == "success")
             ] | sort_by(.created_at) | reverse | .[].workflow_run.id')
           test -n "$run_ids"
           mkdir -p build/restore/pages
