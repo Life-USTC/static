@@ -179,6 +179,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify Release and Server receipt
+        shell: bash
         env:
           STATIC_IMPORT_SNAPSHOT: ${{ needs.release.outputs.snapshot }}
         run: python3 -m tools.monitor_snapshot | tee -a "$GITHUB_STEP_SUMMARY"
