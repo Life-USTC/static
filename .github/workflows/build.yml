@@ -83,23 +83,8 @@ jobs:
           USTC_CATALOG_REQUIRE_LOGIN: "1"
         run: |
           set -euo pipefail
-          rm -rf parts
-          mkdir -p parts
-          for platform in catalog jw young blackboard; do
-            echo "::group::Collect $platform"
-            uv run --no-dev python main.py --platform "$platform"
-            rm -rf "parts/static-$platform"
-            uv run --no-dev python -m tools.platform_snapshots extract build "parts/static-$platform" --platform "$platform"
-            echo "::endgroup::"
-          done
+          uv run --no-dev python main.py
           uv run --no-dev python -m tools.snapshot_health --build-status build/build-status.json
-      - name: Assemble SQLite
-        run: |
-          set -euo pipefail
-          rm -rf assembled
-          uv run --no-dev python -m tools.platform_snapshots merge parts assembled
-          rm -rf build
-          mv assembled build
       - name: Copy static validation inputs
         run: |
           cp -R static/. build/
@@ -140,6 +125,8 @@ jobs:
     outputs:
       snapshot: ${{ steps.identity.outputs.snapshot }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download Release input
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -195,4 +182,3 @@ jobs:
         env:
           STATIC_IMPORT_SNAPSHOT: ${{ needs.release.outputs.snapshot }}
         run: python3 -m tools.monitor_snapshot | tee -a "$GITHUB_STEP_SUMMARY"
-
