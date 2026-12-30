@@ -36,6 +36,9 @@ jobs:
     name: Collect
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    permissions:
+      actions: read
+      contents: read
     outputs:
       snapshot: ${{ steps.release-input.outputs.snapshot }}
     steps:
@@ -71,13 +74,16 @@ jobs:
             --jq '[.artifacts[]
               | select(.expired == false
                   and .workflow_run != null
-                  and .workflow_run.head_branch == "master"
-                  and .workflow_run.conclusion == "success")
+                  and .workflow_run.head_branch == "master")
             ] | sort_by(.created_at) | reverse | .[].workflow_run.id')
-          test -n "$run_ids"
           mkdir -p build/restore/pages
           found_pages=false
           for run_id in $run_ids; do
+            successful_build=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" \
+              --jq '.path == ".github/workflows/build.yml" and .conclusion == "success"')
+            if [ "$successful_build" != true ]; then
+              continue
+            fi
             candidate_dir=$(mktemp -d)
             if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name github-pages --dir "$candidate_dir" && \
                tar -tf "$candidate_dir/artifact.tar" | grep -Fx './snapshot-manifest.json' >/dev/null && \
@@ -89,7 +95,10 @@ jobs:
             fi
             rm -rf "$candidate_dir"
           done
-          test "$found_pages" = true
+          if [ "$found_pages" != true ]; then
+            echo "No successful master build has a Pages artifact containing both snapshot files." >&2
+            exit 1
+          fi
           mkdir -p build/restore/unpacked
           tar -xf build/restore/pages/artifact.tar -C build/restore/unpacked
           uv run --no-dev python -m tools.pages_snapshot restore build/restore/unpacked build/restore/restored
