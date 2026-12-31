@@ -10,8 +10,7 @@
 | 产物 | 内容 |
 |------|------|
 | `data.sqlite.gz` | 完整 SQLite 快照，供 Bridge 导入及增量构建恢复 |
-| `manifest.json` | 快照 schema、生成时间、原始/压缩 SHA-256 与大小、来源不可用范围及 `complete` / `degraded` 健康状态；Bridge 先读取它避免重复下载 |
-| `build-status.json` | 各采集器本次结果、最近一次成功时间及沿用旧课表的学期 |
+| `manifest.json` | 快照 schema、生成时间、原始/压缩 SHA-256 与大小、健康状态、各采集器结果及沿用旧课表的学期；Bridge 先读取它避免重复下载 |
 | `life-ustc-static-guesses.sqlite` | 无法直接从上游键出的推断关系 |
 | `schemas/upstream/*.expected.schema.json` | 从 Pydantic 生成的上游契约 |
 | `bus_calendar_v1.json` | 合肥班车运行日历、分线路来源及班次，按上海日期查询 |
@@ -106,18 +105,16 @@ uv run --frozen python -m tests.check_published_feeds
 业务端读取验收；离线夹具不证明当前上游协议可用。测试和开发期间不要输出 token、Cookie、
 身份列表或带认证参数的 URL。
 
-正式工作流的 `Collector completeness` 独立检查所有选中采集器的本次结果。
-失败时仍可发布带 `health: degraded` 的缓存快照，但工作流不会因此显示整体成功；
-完整验收要求各采集器均为 `ok`，且线上快照为 `health: complete`。
+正式工作流在打包前检查本地 `build-status.json`。采集失败会停止本次发布，
+线上继续提供上一份 Release。完整验收要求各采集器均为 `ok`，且线上快照为 `health: complete`。
 
-读取 [采集状态](https://static.life-ustc.tiankaima.dev/build-status.json) 时，先核对
-`snapshotSha256` 和 `generatedAt` 是否与 manifest 的 `snapshot.sha256` 和 `generatedAt`
-一致，以免在发布切换期间混用两次构建的结果。`builders.<名称>.status` 表示本次采集是否成功。
+读取 [Release 清单](https://github.com/Life-USTC/static/releases/latest/download/manifest.json)
+可核对同一份发布的哈希、生成时间和采集状态。`builders.<名称>.status` 表示本次采集是否成功。
 `lastSuccessfulAt` 是该采集器上一次完整成功的 UTC 时间。失败时沿用恢复的 SQLite 中的记录，
 无法确认时为 `null`。采集器可以按缓存策略跳过历史数据，部分学期也可能回退到上次发布的
 课程和课表组合，具体学期见 `retainedCurriculumSemesterJwIds`。
 
-在仓库根目录检查线上发布的新鲜度，只读取两份公开 JSON，不下载 SQLite 或触发采集。
+在仓库根目录运行以下命令，从公开清单检查线上发布的新鲜度，无需下载 SQLite 或触发采集。
 第二条命令额外要求快照和每个采集器的成功时间距现在都不超过 24 小时。
 
 ```sh
@@ -125,7 +122,6 @@ python3 -m tools.snapshot_health --published
 python3 -m tools.snapshot_health --published --max-age-hours 24
 ```
 
-工具先核对两份文件记录的快照 SHA-256、生成时间和健康状态。若发布切换期间不一致，稍后重试。
 表中第一行是快照生成时间，其余行是各采集器最近一次成功时间，均以 UTC 显示。
 `failed` 行可同时显示上次成功时间。缺失或晚于本次快照的时间标为 `unknown`。
 
@@ -148,7 +144,7 @@ python3 -m tools.snapshot_health --published \
 
 ### 自动监控
 
-- [Static Snapshot](.github/workflows/build.yml) 的 `Confirm Server import` 在通知入队后每分钟读取公开回执，
+- [Static Snapshot](.github/workflows/build.yml) 的 `Verify Release and Server receipt` 在通知入队后每分钟读取公开回执，
   只接受本次构建的哈希和生成时间。摘要显示从生成到首次确认的秒数，包括 Release 发布、排队和采样等待。
   超过 10 分钟会标记警告，监测 30 分钟仍未确认则任务失败。重跑历史任务时，旧快照可能已被后续发布替代。
 - [Snapshot monitor](.github/workflows/snapshot-monitor.yml) 每小时第 43 分钟独立检查，可手动运行。
