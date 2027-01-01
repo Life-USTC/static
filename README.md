@@ -86,7 +86,7 @@ uv run --frozen python -m tests.check_published_feeds
 
 ## 数据从哪来
 
-采集任务通过锁定版本的 Go 助手使用 Client Core 的 Passport、Catalog、JW、Young 和 Blackboard
+采集任务通过锁定版本的 Go 助手使用 Core SDK 的 Passport、Catalog、JW、Young 和 Blackboard
 协议。Python 管理 HTTP、Cookie、采集批次和快照。认证配置为：
 
 - `USTC_PORTAL_TOKEN`：已有的 `d.token`，通过本地管道传给 Go helper。
@@ -159,7 +159,7 @@ python3 -m tools.snapshot_health --published \
   核对原发布任务的 delivery ID、队列错误和缓存回执。监控只读，不会重新发送导入请求。
 
 ```sh
-go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"
+go install "github.com/Life-USTC/core-sdk/cmd/ustc-passport@$(cat .core-sdk-version)"
 ```
 
 构建器（`main.py`）按需运行：

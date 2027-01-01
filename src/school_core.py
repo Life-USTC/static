@@ -1,4 +1,4 @@
-"""Adapt Client Core school operations to Static's HTTP and browser sessions."""
+"""Adapt Core SDK school operations to Static's HTTP and browser sessions."""
 
 import asyncio
 import json
@@ -28,7 +28,7 @@ def _input(operation: str, args: dict[str, Any] | None, *, decision: bool) -> by
 
 def _output(operation: str, code: int | None, output: bytes) -> Any:
     if code:
-        raise RuntimeError(f"Client Core collector helper failed for {operation}")
+        raise RuntimeError(f"Core SDK collector helper failed for {operation}")
     result = json.loads(output)
     if isinstance(result, dict) and (error := result.get("error")):
         if result.get("error_kind") == "type":
@@ -50,9 +50,7 @@ async def _call(operation: str, args: dict[str, Any] | None, *, decision: bool) 
             env=_environment(),
         )
     except FileNotFoundError:
-        raise RuntimeError(
-            "install the pinned Client Core ustc-passport helper"
-        ) from None
+        raise RuntimeError("install the pinned Core SDK ustc-passport helper") from None
     exchange = asyncio.create_task(process.communicate(payload))
     try:
         output, _ = await asyncio.shield(exchange)
@@ -87,9 +85,7 @@ def _call_sync(operation: str, args: dict[str, Any] | None, *, decision: bool) -
             check=False,
         )
     except FileNotFoundError:
-        raise RuntimeError(
-            "install the pinned Client Core ustc-passport helper"
-        ) from None
+        raise RuntimeError("install the pinned Core SDK ustc-passport helper") from None
     return _output(operation, process.returncode, process.stdout)
 
 

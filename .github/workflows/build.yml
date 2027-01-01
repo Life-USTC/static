@@ -8,7 +8,7 @@ on:
     paths:
       - .github/workflows/build.yml
       - .python-version
-      - .client-core-version
+      - .core-sdk-version
       - blackboard-config.yaml
       - main.py
       - pyproject.toml
@@ -46,8 +46,8 @@ jobs:
         with:
           go-version: '1.26.10'
           cache: false
-      - name: Install Client Core Passport helper
-        run: go install "github.com/Life-USTC/client-core/cmd/ustc-passport@$(cat .client-core-version)"
+      - name: Install Core SDK Passport helper
+        run: go install "github.com/Life-USTC/core-sdk/cmd/ustc-passport@$(cat .core-sdk-version)"
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install dependencies

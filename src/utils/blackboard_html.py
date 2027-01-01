@@ -1,4 +1,4 @@
-"""Adapt Client Core's Blackboard guest HTML to Static's storage records."""
+"""Adapt Core SDK's Blackboard guest HTML to Static's storage records."""
 
 from __future__ import annotations
 

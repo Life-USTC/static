@@ -1,4 +1,4 @@
-"""Execute Client Core's HTTP-only portal protocol over private local pipes."""
+"""Execute Core SDK's HTTP-only portal protocol over private local pipes."""
 
 import asyncio
 import base64
@@ -131,7 +131,7 @@ async def login(
                     await reply({"error": True})
             raise RuntimeError("Portal authentication helper ended unexpectedly")
     except FileNotFoundError:
-        raise RuntimeError("Install the pinned Client Core helper") from None
+        raise RuntimeError("Install the pinned Core SDK helper") from None
     except TimeoutError:
         raise RuntimeError("Portal authentication timed out") from None
     finally:
