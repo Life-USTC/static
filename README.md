@@ -1,9 +1,9 @@
 # Life@USTC Static
 
-为 Life@USTC **server** 准备的上游科大数据快照仓库。不面向终端用户；成功构建后发布到
-带 Unix Timestamp 的 GitHub Release，由 [Static Import Bridge](https://github.com/Life-USTC/static-import-bridge) 导入数据库。
+采集中国科大公开和授权数据，为 Life@USTC 服务端生成快照。构建成功后在 GitHub 发布，由
+[快照导入服务](https://github.com/Life-USTC/static-import-bridge) 导入数据库。
 
-站点根：`https://static.life-ustc.tiankaima.dev/`
+[静态资源站点](https://static.life-ustc.tiankaima.dev/)
 
 ## 发布什么
 
@@ -19,7 +19,7 @@
 | `geo_data.json` / `building_img_rules.json` / `feed_source.json` / `imgs/` | 地理、建筑图规则、订阅源元数据与图片 |
 | `room_maps.json` / `imgs/rooms/` | 由 `room_map_annotations.json` 生成的、按房间高亮的楼层图 |
 
-快照 Release 使用 `snapshot-<Unix Timestamp>` tag，并将最新版本标记为 GitHub Latest Release。
+快照使用 `snapshot-<Unix Timestamp>` 标签，其中时间戳为 Unix 秒数。新版本标记为 GitHub 最新发行版。
 脚本应读取
 [`manifest.json`](https://github.com/Life-USTC/static/releases/latest/download/manifest.json)
 中的 `compressedSnapshot.url`，相对清单地址下载 gzip 并解压。解压后是完整数据库，
@@ -29,10 +29,9 @@
 超过 1,000,000,000 字节时停止发布。
 
 构建环境可用 `pigz` 时，完整 SQLite 快照最多用四个线程压缩。其他环境使用 Python gzip。
-manifest 记录实际发布的压缩包及解压后的快照校验值。
-从发布产物恢复采集缓存时，含 manifest 的产物必须提供完整压缩包。恢复会校验压缩前后的
-大小和 SHA-256，并核对 SQLite 的生成时间及 schema 版本。校验失败时可尝试上一份成功产物。
-发布 manifest 之前的产物仍沿用旧格式恢复。
+发布清单记录压缩包及解压后快照的校验值。恢复带清单的采集缓存时，需要完整压缩包。
+恢复时校验压缩前后的大小和 SHA-256，并核对 SQLite 的生成时间及结构版本。校验失败时可尝试上一份成功产物。
+引入清单前发布的产物沿用旧格式恢复。
 
 房间高亮覆盖 `building_img_rules.json` 引用的 40 张楼层图中明确标注房号的 246 个房间；未标注房号的
 空间不推测编号，查询时仍返回楼层概览。房间边界保存在 `static/room_map_annotations.json`，
@@ -86,25 +85,21 @@ uv run --frozen python -m tests.check_published_feeds
 
 ## 数据从哪来
 
-采集任务通过锁定版本的 Go 助手使用 Core SDK 的 Passport、Catalog、JW、Young 和 Blackboard
-协议。Python 管理 HTTP、Cookie、采集批次和快照。认证配置为：
+采集任务通过固定版本的 Core SDK Go 助手接入 Passport、课程目录、教务系统、智慧团学和 Blackboard。
+Python 管理 HTTP 请求、Cookie、采集批次和快照。认证需要两项配置。
 
-- `USTC_PORTAL_TOKEN`：已有的 `d.token`，通过本地管道传给 Go helper。
-- `USTC_IDENTITY`：明确选择 `graduate` 或 `undergraduate`，不根据 token 默认身份推断。
+- `USTC_PORTAL_TOKEN` 是已有的门户令牌 `d.token`，通过本地管道传给 Go 助手。
+- `USTC_IDENTITY` 必须显式设为研究生（`graduate`）或本科生（`undergraduate`）。
 
-流程全程使用 HTTP，不依赖 Chromium / Patchright。先建立门户和 CAS 会话，再通过身份切换接口
-及一次性凭据切换到对应学号；核对身份 ID、学号和
-`SOURCEID_TGC` 后才为 Catalog / JW 获取业务会话。没有匹配身份、切换失败或 token 失效时
-会停止认证，不会回退到密码或 TOTP。token 失效需要更新配置；此实现不负责签发或续期 token。
-`USTC_TIMEOUT_MS` 控制认证时限（默认 60000，最大 180000 毫秒）。
-认证 HTTP 请求遵守该时限，不使用 HTTPX 默认的 5 秒单次请求时限。
-并发采集时 CAS 回调可能超过 5 秒；超时会标明认证阶段，而不会误报 token 失效。
-身份切换使用所选身份的学号作为 CAS 用户名、一次性 CT 凭据作为密码；
-验收必须包含 JW 等业务端读取，因为仅检查 `getUser` 不能证明业务端收到正确的学号。
+认证全程使用 HTTP，无需 Chromium 或 Patchright。建立门户和 CAS 会话后，使用一次性凭据切换学号，并核对身份 ID、学号和
+`SOURCEID_TGC`，再获取课程目录和教务系统的会话。身份不匹配、切换失败或令牌失效都会中止认证。
+令牌失效时需更新配置。Go 助手只使用已有的门户令牌，认证失败时也不会回退到密码或动态口令（TOTP）。
+`USTC_TIMEOUT_MS` 控制认证时限，默认 60000 毫秒，上限 180000 毫秒，覆盖 HTTPX 默认的 5 秒单次请求时限。
+并发采集时 CAS 回调可能超过 5 秒，超时报错会说明所处的认证阶段。
+切换身份时，CAS 用户名为所选学号，密码为一次性 CT 凭据。验收时须在 JW 等业务端实际读取数据，并核对身份。`getUser` 只反映门户身份。
 
-构建工作流读取同名 token Secret 和身份 Variable。切换生产配置前，需完成真实身份切换和
-业务端读取验收；离线夹具不证明当前上游协议可用。测试和开发期间不要输出 token、Cookie、
-身份列表或带认证参数的 URL。
+构建工作流从同名的 GitHub 密钥和变量分别读取令牌与身份。切换生产配置前，须用真实账号验证身份切换和业务端读取。
+测试和开发期间不要输出令牌、Cookie、身份列表或带认证参数的网址。
 
 正式工作流的 `Collector completeness` 独立检查所有选中采集器的本次结果。
 失败时仍可发布带 `health: degraded` 的缓存快照，但工作流不会因此显示整体成功；
@@ -135,7 +130,7 @@ python3 -m tools.snapshot_health --published --max-age-hours 24
 - 退出码 1 表示读取失败、文件不一致、采集降级、来源不可用、时间未知或超过时限。
 - 退出码 2 表示参数错误。`--platform` 用于本地采集结果检查。
 
-另外核对 Server 实际导入的快照时，可显式读取 Server 的公开回执。
+还可读取服务端的公开回执，核对实际导入的快照。
 
 ```sh
 python3 -m tools.snapshot_health --published \
@@ -143,7 +138,7 @@ python3 -m tools.snapshot_health --published \
 ```
 
 工具要求原始 SQLite 的 SHA-256 和 PostgreSQL 毫秒精度的生成时间都一致，
-并单独显示 Server 记录的 Young 来源同步时间。回执较旧、不一致、尚无导入记录或无法读取时，
+并单独显示服务端记录的智慧团学数据同步时间。回执较旧、不一致、尚无导入记录或无法读取时，
 命令返回 1。缓存是否已清除需要另行核对。
 
 ### 自动监控
@@ -151,26 +146,24 @@ python3 -m tools.snapshot_health --published \
 - [Static Snapshot](.github/workflows/build.yml) 的 `Confirm Server import` 在通知入队后每分钟读取公开回执，
   只接受本次构建的哈希和生成时间。摘要显示从生成到首次确认的秒数，包括 Release 发布、排队和采样等待。
   超过 10 分钟会标记警告，监测 30 分钟仍未确认则任务失败。重跑历史任务时，旧快照可能已被后续发布替代。
-- [Snapshot monitor](.github/workflows/snapshot-monitor.yml) 每小时第 43 分钟独立检查，可手动运行。
-  发布或任一采集器成功时间超过 36 小时、采集降级、发布文件不一致或 Server 未跟上都会使检查失败。
+- [快照监控](.github/workflows/snapshot-monitor.yml) 每小时第 43 分钟独立检查，也可手动运行。
+  发布或任一采集器成功时间超过 36 小时、采集降级、发布文件不一致或服务端未导入相应快照都会使检查失败。
   短暂异常会重试两次，新发布的完整快照有 30 分钟导入宽限期。可在本地运行 `python3 -m tools.monitor_snapshot`。
-- 检查失败时先查看 Actions 摘要的采集结果和哈希。若 Server 落后，按
-  [Bridge 排查步骤](https://github.com/Life-USTC/static-import-bridge#following-a-publication)
-  核对原发布任务的 delivery ID、队列错误和缓存回执。监控只读，不会重新发送导入请求。
+- 检查失败时先查看 GitHub Actions 摘要的采集结果和哈希。服务端导入滞后时，核对原发布任务的投递编号、队列错误和缓存回执。
+  监控只读取状态，不会重新发送导入请求。[导入服务排查步骤](https://github.com/Life-USTC/static-import-bridge#following-a-publication)
 
 ```sh
 go install "github.com/Life-USTC/core-sdk/cmd/ustc-passport@$(cat .core-sdk-version)"
 ```
 
-构建器（`main.py`）按需运行：
+`main.py` 按需运行以下采集器。各采集器使用同一个快照库。
 
-- **catalog** — `catalog.ustc.edu.cn` 的课程目录、教学班、考试和培养方案
-- **jw** — `jw.ustc.edu.cn` 的全校开课查询、课表和教室资料
-- **young** — `young.ustc.edu.cn` 智慧团学活动 → 写入同一快照库
-- **blackboard** — `www.bb.ustc.edu.cn` 匿名访客会话可见的课程作业 / 实验 / 参考资料
-  → 写入同一快照库的 `blackboard_pages` 与 `blackboard_resources`
+- `catalog` 从 `catalog.ustc.edu.cn` 采集课程目录、教学班、考试和培养方案。
+- `jw` 从 `jw.ustc.edu.cn` 采集全校开课、课表和教室资料。
+- `young` 从 `young.ustc.edu.cn` 采集智慧团学活动。
+- `blackboard` 从 `www.bb.ustc.edu.cn` 采集匿名访客可见的作业、实验和参考资料，写入 `blackboard_pages` 与 `blackboard_resources`。
 
-Young 每次构建都会完整刷新进行中和已结束活动列表，并在分页不完整或上游请求失败时保留上一份可用快照。
+每次构建都会完整刷新智慧团学的活动列表，包括进行中和已结束的活动，并在分页不完整或上游请求失败时保留上一份可用快照。
 活动列表、系列场次和标题检索记录的 `upstream_fetches.fetched_at` 使用本批采集完成时间
 `young_events_synced_at`。单位名称使用部门树响应的观察时间。沿用的记录保留原时间，
 合并快照时不会把它们标记为新采集的数据。
@@ -182,18 +175,18 @@ Young 每次构建都会完整刷新进行中和已结束活动列表，并在�
 每行通过独立的 `upstream_fetches` 记录保留来源：固定端点、原 HTTP 响应 SHA-256、采集器观察时间和
 会话可见范围，不保存令牌或加密查询参数。`young_names_*` 元数据区分当前引用范围、最近尝试状态和
 最近成功响应的来源；这些时间不代表上游事件时间，也不会推进或替代 `young_events_synced_at`。
-名称仅为这一来源的观察值，不是全校完整组织身份目录，也不改变 server 的主承办方标量、关注或通知。
+名称只反映该来源的观测结果。服务端的主办方和承办方仍各用单值字段，关注和通知沿用原规则。
 
 活动数据健康而部门树失败时，仍可更新活动：当前完整引用范围之外的名称缓存会被移除，范围内未匹配的
 旧名称保留原值和原 `fetch_id`，新未知 ID 保持未解析。空树或未命中不是组织删除依据；引用字段本身
 部分异常时，仅补充本次明确引用且树中精确命中的名称，不清理旧缓存。元数据中的
-`young_names_reference_complete` 和尝试状态明确标记 partial，不声称整个缓存已刷新；新命中行使用新
+`young_names_reference_complete` 和尝试状态明确标记为部分完成（`partial`），不声称整个缓存已刷新；新命中行使用新
 真实来源，其他行仍保留旧来源。完全没有明确引用时不请求树，保留旧范围并标记未知。
 可选名称写入失败时回滚名称更新，已排除的无关名称仍保持清理状态。存储、回滚或最终提交失败会阻止发布。
-此表覆盖本次采集记录的引用范围，server 保留的历史活动可能引用其他组织。
+此表覆盖本次采集记录的引用范围，服务端保留的历史活动可能引用其他组织。
 
 构建器失败时保留原有产物。教学班按学期提交，一个学期失败仍可使用其他学期已验证的更新。`build-status.json` 记录各构建器状态。
-旧的 curriculum JSON 端点与 upstream response cache **已停发**。
+旧课表（`curriculum`）JSON 接口和上游响应缓存已停止发布。
 
 ## 学校课程目录
 
@@ -208,17 +201,17 @@ Young 每次构建都会完整刷新进行中和已结束活动列表，并在�
 ## JW 补充资料
 
 JW 任务直接读取「全校开课查询」的学期列表，核对数据完整性后按学期提交。
-首次获取全部学期；活跃学期每天更新，当前学期和下一个学期每日检查，更远的未开始学期每周检查。已结束学期的完整课表和教学班资料长期复用，缺失或不完整的记录仍会补采。
+首次获取全部学期。当前学期和下一学期每天检查，更远的未开始学期每周检查。已结束学期的完整课表和教学班资料长期复用，缺失或不完整的记录仍会补采。
 `jw_catalog_course_infos`、`jw_catalog_lesson_infos` 复用课程/教学班资料的字段格式，
 按课程 ID 去重；`jw` 子对象保留学时分项、先修关系、评分规则、授课周次、选课条件和学期日历附件等补充字段，不保存完整教师或账号对象。
-server 以 catalog 为优先来源，用 JW 补缺；来源之间的身份冲突仍会隔离。
+服务端优先使用课程目录的数据，再用 JW 补缺。不同来源的标识发生冲突时，相关记录分开处理。
 首次历史回填会比后续日更慢，每个学期独立提交，失败保留该学期旧数据。
 
 ## Blackboard 公开课程资料
 
-在 `blackboard-config.yaml` 添加 course id 即可增加抓取课程。
+要增加采集课程，可在 `blackboard-config.yaml` 添加课程 ID。
 
-会话用的是站点自己的匿名入口
+采集器使用站点的匿名访客入口
 `GET /webapps/login?action=guest_login&new_loc=%2Fwebapps%2Fblackboard%2Fexecute%2Flauncher%3Ftype%3DCourse%26id%3D<course_id>`，
 `access_mode` 恒为 `guest_session`。校外网络网关要求认证时，先完成网关认证，再通过 Blackboard 访客入口访问。
 
@@ -226,12 +219,11 @@ server 以 catalog 为优先来源，用 JW 补缺；来源之间的身份冲突
 
 `blackboard_resources` 每行记录请求 URL、最终 URL、状态码、MIME、文件名、字节数、
 SHA-256、本地路径、来源页面和分类（`homework` / `lab` / `answer` / `report` /
-`slides` / `reference` / `other`）。文件本体只落在 git 忽略、**不发布**到 Pages 的
-`.artifacts/blackboard/files/<sha256>` 下（按内容寻址去重）；快照里发布的是元数据索引，
-不转载课程文件。带上一次的 `ETag` / `Last-Modified` 做条件请求，304 时沿用已记录的
-SHA-256 与大小，不重复下载。
+`slides` / `reference` / `other`）。文件只保存在 Git 忽略的 `.artifacts/blackboard/files/<sha256>` 中，按内容去重。
+公开产物里只提供元数据索引。条件请求附上已记录的 `ETag` 和 `Last-Modified`，收到 HTTP 304 时沿用记录的
+SHA-256 和大小，无需再次下载。
 
-`blackboard_pages` 只把有条目的 listContent 页标成 `indexed = 1`。登录壳页
+`blackboard_pages` 只将有条目的 `listContent` 页面标记为 `indexed = 1`。登录页面
 （`page_kind = login`）、正文哈希重复的页面（`duplicate`）、无条目的导航页
 （`navigation`）和「找不到资源」（`not_found`）都记录但不进正文索引。
 
@@ -247,14 +239,16 @@ SHA-256 与大小，不重复下载。
 `--platform catalog`、`--platform jw`、`--platform young` 或 `--platform blackboard`。
 需要观察上游契约时运行 `uv run python main.py --verify-upstream-contract`。
 
-Release 发布成功后，`request-import` 通过 webhook 触发服务端导入。配置项为
-`STATIC_IMPORT_WEBHOOK_URL` 和 `STATIC_IMPORT_WEBHOOK_SECRET`。即使 workflow 成功，
-也应检查 manifest 中的 `health` 和不可用来源。通知携带本次 Release 的原始 SQLite SHA-256 和生成时间。
-`Import` 步骤成功表示通知已入队；数据库提交与缓存刷新结果由 [Bridge worker](https://github.com/Life-USTC/static-import-bridge) 记录。
+发布成功后，`request-import` 通过 Webhook 通知服务端导入。配置项为
+`STATIC_IMPORT_WEBHOOK_URL` 和 `STATIC_IMPORT_WEBHOOK_SECRET`。工作流成功后仍应查看发布清单的 `health` 和不可用来源。
+通知携带原始 SQLite 的 SHA-256 和生成时间。`Import` 步骤成功表示通知已入队。
+数据库提交与缓存刷新结果由[导入服务的后台任务](https://github.com/Life-USTC/static-import-bridge)记录。
 
 本地检查使用 `uv run ruff check .`、`uv run ruff format --check .` 和
 `uv run ty check .`。离线测试使用 `uv run python -m unittest discover -s tests -q`。
 
-## License & Warranty
+<a id="license--warranty"></a>
 
-WE PROVIDE ABSOLUTELY NO WARRANTY. USE THIS SOFTWARE AT YOUR OWN RISK.
+## 免责声明
+
+我们不提供任何保证。使用本软件的风险由使用者自行承担。
